@@ -153,7 +153,7 @@ pub fn parse_file_stem(stem: &str) -> NameInfo {
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct FolderInfo {
     pub date: Option<Ymd>,
-    /// 날짜를 뺀 설명 (예: "노빌리티수정")
+    /// 날짜를 뺀 설명 (예: "제품수정")
     pub label: String,
 }
 
@@ -219,9 +219,9 @@ mod tests {
         let n = parse_file_stem("축분_001_261119");
         assert_eq!(n.scene.as_deref(), Some("001"));
         assert_eq!(n.track, "축분_001");
-        let m = parse_file_stem("노빌리티이미지용_250829");
+        let m = parse_file_stem("제품이미지용_250829");
         assert_eq!(m.scene, None);
-        assert_eq!(m.track, "노빌리티이미지용");
+        assert_eq!(m.track, "제품이미지용");
     }
 
     #[test]
@@ -240,12 +240,12 @@ mod tests {
         assert_eq!(c.track, "001");
         assert_eq!(c.date, Some(261123));
         assert!(parse_file_stem("003_261124_test").warn.is_some());
-        assert!(parse_file_stem("노빌리티").warn.is_none());
+        assert!(parse_file_stem("제품").warn.is_none());
     }
 
     #[test]
     fn folders() {
-        assert_eq!(parse_folder("260408_노빌리티수정"), FolderInfo { date: Some(260408), label: "노빌리티수정".into() });
+        assert_eq!(parse_folder("260408_제품수정"), FolderInfo { date: Some(260408), label: "제품수정".into() });
         assert_eq!(parse_folder("still_260424").date, Some(260424));
         assert_eq!(parse_folder("bio").date, None);
     }
