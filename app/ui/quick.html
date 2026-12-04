@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>SID Finder 빠른 검색</title>
+<link rel="stylesheet" href="style.css">
+<style>
+  body { background: var(--surface); }
+  .q { height: 100%; display: flex; flex-direction: column; border: 1px solid var(--line-2); border-radius: 10px; overflow: hidden; }
+  .bar { height: 3px; background: linear-gradient(135deg, #B5D334 0%, #D9E02A 55%, #ECE51C 100%); }
+  .in { display: flex; align-items: center; gap: 12px; padding: 0 20px; height: 64px; border-bottom: 1px solid var(--line); color: var(--lime-ink); }
+  .in input { flex: 1; border: 0; outline: 0; font-size: 20px; background: transparent; color: var(--text); }
+  .list { flex: 1; overflow: auto; padding: 8px 10px; }
+  .foot { display: flex; gap: 18px; padding: 10px 20px; border-top: 1px solid var(--line); font-size: 12px; color: var(--dim); }
+  .foot b { font-family: var(--latin); color: var(--text); font-weight: 600; }
+  .hit .t { width: 64px; height: 44px; border-radius: 4px; overflow: hidden; flex: none; }
+</style>
+</head>
+<body>
+<div class="q">
+  <div class="bar"></div>
+  <label class="in"><span id="ic"></span><input id="q" type="search" placeholder="제품명, 003, 축분…" aria-label="검색어" autocomplete="off" spellcheck="false"><span class="dim" style="font-size:12px" id="count"></span></label>
+  <div class="list" id="list"><div class="empty">거래처·제품명·씬 번호·파일명으로 찾기</div></div>
+  <div class="foot"><span><b>Enter</b> 열기</span><span><b>Ctrl+Enter</b> 폴더 열기</span><span><b>Shift+Enter</b> SID Finder에서 보기</span><span style="margin-left:auto"><b>Esc</b> 닫기</span></div>
+</div>
+<script src="common.js"></script>
+<script>
+$('#ic').innerHTML = ICON.search;
+let hits = [], cur = 0, timer;
+const q = $('#q');
+listen('quick-open', () => { q.focus(); q.select(); });
+window.addEventListener('focus', () => q.focus());
+q.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(run, 120); });
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') return call('hide_quick');
+  if (e.key === 'ArrowDown') { cur = Math.min(hits.length - 1, cur + 1); mark(); e.preventDefault(); }
+  if (e.key === 'ArrowUp') { cur = Math.max(0, cur - 1); mark(); e.preventDefault(); }
+  if (e.key === 'Enter' && hits[cur]) act(hits[cur], e);
+});
+async function run() {
+  const v = q.value.trim();
+  if (!v) { hits = []; $('#list').innerHTML = '<div class="empty">거래처·제품명·씬 번호·파일명으로 찾기</div>'; $('#count').textContent = ''; return; }
+  hits = (await call('search', { q: v, client: null }).catch(() => [])).slice(0, 60);
+  cur = 0;
+  $('#count').innerHTML = `결과 <span class="num">${hits.length}</span>`;
+  $('#list').innerHTML = hits.length ? hits.map((h, i) => {
+    const x = h.hit;
+    const name = x.type === 'output' ? x.rel.split('/').slice(1).join('/') : x.name;
+    const badge = x.type === 'file' ? (x.latest ? '<span class="badge ok">최신</span>' : '<span class="badge mute">이전</span>') : x.type === 'folder' ? '<span class="badge mute">폴더</span>' : `<span class="badge mute">출력 ${x.count}</span>`;
+    const ic = x.type === 'file' ? ICON.file : x.type === 'folder' ? ICON.folder : ICON.image;
+    return `<button class="hit" data-i="${i}"><span class="ic">${ic}</span><span class="main"><div class="nm">${esc(name)}</div><div class="pt">${esc(h.client)} › ${esc(x.rel.split('/').slice(1, -1).join(' › ') || h.folder_name)}${x.size ? ' · ' + bytes(x.size) : ''}</div></span>${badge}<span class="dt">${day(x.mtime)}</span></button>`;
+  }).join('') : '<div class="empty"><b>찾은 것이 없습니다</b></div>';
+  document.querySelectorAll('.hit').forEach((b) => {
+    b.onclick = (e) => act(hits[Number(b.dataset.i)], e);
+    b.onmousemove = () => { cur = Number(b.dataset.i); mark(); };
+  });
+  mark();
+}
+function mark() { document.querySelectorAll('.hit').forEach((b) => b.classList.toggle('on', Number(b.dataset.i) === cur)); document.querySelector('.hit.on')?.scrollIntoView({ block: 'nearest' }); }
+async function act(h, e) {
+  const x = h.hit;
+  if (e.shiftKey || x.type !== 'file' && !e.ctrlKey) {
+    return call('open_in_main', { kind: x.type === 'file' ? 'track' : x.type, id: x.type === 'file' ? x.track : x.type === 'folder' ? x.folder : x.output });
+  }
+  await call('hide_quick');
+  if (e.ctrlKey) return call('reveal', { rel: x.rel });
+  return call('open_file', { rel: x.rel });
+}
+</script>
+</body>
+</html>

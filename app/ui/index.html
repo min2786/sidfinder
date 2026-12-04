@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>SID Finder</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="app">
+  <header class="top">
+    <div class="brand"><img src="assets/sid-mark.png" alt="SID"><b>sid <span>finder</span></b></div>
+    <label class="searchbox">
+      <span class="dim" id="searchIcon"></span>
+      <input id="q" type="search" placeholder="거래처, 제품명, 씬 번호, 파일명 — 예: 제품명, 003, 축분" aria-label="검색" autocomplete="off" spellcheck="false">
+      <span class="kbd">Ctrl+Alt+F</span>
+    </label>
+    <div class="scan" id="scan"></div>
+    <button class="btn icon-btn" id="rescan" aria-label="다시 스캔" title="다시 스캔"></button>
+    <button class="btn icon-btn" id="settings" aria-label="설정" title="설정"></button>
+  </header>
+  <div class="body" id="body"></div>
+</div>
+<script src="common.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
