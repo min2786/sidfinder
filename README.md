@@ -41,7 +41,7 @@ cargo test -p sidfinder-core
 cd app && npx @tauri-apps/cli@2 dev
 ```
 
-`main` 에 올리면 GitHub Actions 가 설치 파일을 만들고, `v*` 태그를 올리면 Releases 에 올립니다.
+`main` 에 올리면 GitHub Actions 가 설치 파일을 만들어 `app/src-tauri/tauri.conf.json` 의 버전(예: `0.1.0` → 릴리스 `v0.1.0`)으로 Releases 에 올립니다. 같은 버전이면 설치 파일만 바뀌고, 버전 숫자를 올리면 새 릴리스가 생깁니다.
 
 ## 다음 단계
 - 2단계: 이미지로 찾기 (거래처가 보낸 참고 이미지 → 같은·비슷한 출력물 → 원본)
