@@ -148,6 +148,60 @@ fn shell_pixels(path: &str, size: i32) -> Option<(i32, i32, Vec<u8>)> {
     }
 }
 
+/// 양선형 보간으로 크기 바꾸기 (BGRA)
+fn resample(src: &[u8], sw: i32, sh: i32, dw: i32, dh: i32) -> Vec<u8> {
+    if sw == dw && sh == dh {
+        return src.to_vec();
+    }
+    let mut out = vec![0u8; (dw * dh * 4) as usize];
+    // 많이 줄일 때는 상자 평균
+    if sw >= dw * 2 && sh >= dh * 2 {
+        for y in 0..dh {
+            let y0 = y * sh / dh;
+            let y1 = ((y + 1) * sh / dh).max(y0 + 1);
+            for x in 0..dw {
+                let x0 = x * sw / dw;
+                let x1 = ((x + 1) * sw / dw).max(x0 + 1);
+                let mut acc = [0u32; 4];
+                let mut n = 0u32;
+                for yy in y0..y1 {
+                    for xx in x0..x1 {
+                        let o = ((yy * sw + xx) * 4) as usize;
+                        for c in 0..4 {
+                            acc[c] += src[o + c] as u32;
+                        }
+                        n += 1;
+                    }
+                }
+                let d = ((y * dw + x) * 4) as usize;
+                for c in 0..4 {
+                    out[d + c] = (acc[c] / n) as u8;
+                }
+            }
+        }
+        return out;
+    }
+    for y in 0..dh {
+        let fy = ((y as f32 + 0.5) * sh as f32 / dh as f32 - 0.5).max(0.0);
+        let y0 = fy.floor() as i32;
+        let y1 = (y0 + 1).min(sh - 1);
+        let ty = fy - y0 as f32;
+        for x in 0..dw {
+            let fx = ((x as f32 + 0.5) * sw as f32 / dw as f32 - 0.5).max(0.0);
+            let x0 = fx.floor() as i32;
+            let x1 = (x0 + 1).min(sw - 1);
+            let tx = fx - x0 as f32;
+            let d = ((y * dw + x) * 4) as usize;
+            for c in 0..4 {
+                let p = |xx: i32, yy: i32| src[((yy * sw + xx) * 4) as usize + c] as f32;
+                let v = p(x0, y0) * (1.0 - tx) * (1.0 - ty) + p(x1, y0) * tx * (1.0 - ty) + p(x0, y1) * (1.0 - tx) * ty + p(x1, y1) * tx * ty;
+                out[d + c] = v.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    out
+}
+
 /// 정사각형 섬네일 만들기 (흰 바탕 가운데, 시퀀스면 뒤에 한 장 겹침 + 장수)
 pub fn make(req: &Request) -> HBITMAP {
     let n = req.size;
@@ -168,9 +222,12 @@ pub fn make(req: &Request) -> HBITMAP {
         }
         let inset = if req.badge.is_some() { (n / 28).max(3) } else { 0 };
         let inner = n - inset * 2;
-        if let Some((w, h, px)) = shell_pixels(&req.path, inner) {
-            let w = w.min(inner);
-            let h = h.min(inner);
+        if let Some((sw, sh, spx)) = shell_pixels(&req.path, inner) {
+            // 칸에 맞게 크기 조절 (원본 줄 폭을 지켜서 — 줄무늬 방지)
+            let k = (inner as f32 / sw as f32).min(inner as f32 / sh as f32).min(4.0);
+            let w = ((sw as f32 * k).round() as i32).clamp(1, inner);
+            let h = ((sh as f32 * k).round() as i32).clamp(1, inner);
+            let px = resample(&spx, sw, sh, w, h);
             let ox = inset * 2 + (inner - w) / 2 - inset;
             let oy = inset + (inner - h) / 2;
             let any_alpha = px.chunks_exact(4).any(|p| p[3] != 0);
