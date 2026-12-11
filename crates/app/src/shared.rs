@@ -31,6 +31,7 @@ pub const WM_INDEX: u32 = 0x8000 + 1; // WM_APP + 1
 pub const WM_STATUS: u32 = 0x8000 + 2;
 pub const WM_THUMB: u32 = 0x8000 + 3;
 pub const WM_TRAY: u32 = 0x8000 + 4;
+pub const WM_UPDATE: u32 = 0x8000 + 5;
 
 #[cfg(windows)]
 fn post(sh: &Shared, msg: u32) {

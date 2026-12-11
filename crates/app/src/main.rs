@@ -12,6 +12,8 @@ mod settings;
 mod thumbs;
 #[cfg(windows)]
 mod ui;
+#[cfg(windows)]
+mod update;
 
 #[cfg(windows)]
 fn main() {

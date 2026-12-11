@@ -9,6 +9,7 @@ use crate::icons::{self, Icon};
 use crate::settings::Settings;
 use crate::shared::*;
 use crate::thumbs::{Done, Request, Worker};
+use crate::update;
 use sidfinder_index::query::{parse, Filter, Options};
 use sidfinder_index::search::{search, SortKey};
 use sidfinder_index::seq;
@@ -78,11 +79,13 @@ const C_MENU_V: usize = 363;
 const C_MENU_S: usize = 364;
 const C_ESC: usize = 365;
 const C_TRAY_SHOW: usize = 370;
+const C_UPDATE: usize = 371;
 
 const HOTKEY_ID: i32 = 1;
 const TIMER_SEARCH: usize = 1;
 const TIMER_PLAY: usize = 2;
 const TIMER_REFRESH: usize = 3;
+const TIMER_UPDATE: usize = 4;
 
 const PREVIEW_KEY: u64 = 1 << 63;
 const TBM_GETPOS: u32 = 0x0400;
@@ -134,6 +137,8 @@ struct App {
     playing: bool,
     tray: bool,
     topmost: bool,
+    update_note: Option<String>,
+    updating: bool,
 }
 
 static mut APP: *mut App = std::ptr::null_mut();
@@ -255,6 +260,8 @@ pub fn run() {
             playing: false,
             tray: false,
             topmost: false,
+            update_note: None,
+            updating: false,
         });
         APP = Box::into_raw(a);
         app().create_children(hinst.into());
@@ -270,6 +277,8 @@ pub fn run() {
         crate::source::start(sh);
         let _ = SetFocus(app().edit);
         app().run_search(true);
+        // 켠 뒤 잠시 있다가 하루 한 번 조용히 확인
+        SetTimer(hwnd, TIMER_UPDATE, 15_000, None);
 
         let accel = make_accels();
         let mut msg = MSG::default();
@@ -620,7 +629,10 @@ impl App {
         } else {
             format!("{:.1} ms", self.micros as f64 / 1000.0)
         };
-        let src = self.sh.status.lock().unwrap().clone();
+        let mut src = self.sh.status.lock().unwrap().clone();
+        if let Some(n) = &self.update_note {
+            src = format!("{n} · {src}");
+        }
         let z = self.st.view.min(9);
         let objs = if z == 0 { objs } else { format!("{objs} · 섬네일 {}단계 (Ctrl+휠)", z) };
         for (i, t) in [objs, info, src].iter().enumerate() {
@@ -1048,6 +1060,100 @@ impl App {
         msg(self.hwnd, &t);
     }
 
+    // ───────── 업데이트 (알려주고 고르게) ─────────
+
+    fn check_update(&mut self, manual: bool) {
+        if self.updating {
+            return;
+        }
+        if manual {
+            self.set_temp_status("업데이트 확인 중…");
+        }
+        let h = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let r = update::check();
+            post_update(h, UpdMsg::Checked { manual, result: r });
+        });
+    }
+
+    fn set_temp_status(&self, t: &str) {
+        let w = wide(t);
+        send(self.status, SB_SETTEXTW, 2, w.as_ptr() as isize);
+    }
+
+    fn on_update(&mut self, m: UpdMsg) {
+        match m {
+            UpdMsg::Checked { manual, result } => {
+                self.st.update_checked = now_secs();
+                self.st.save();
+                match result {
+                    Ok(l) if update::newer(&l.version, update::CURRENT) => {
+                        self.update_note = Some(format!("새 버전 {} — 파일 › 업데이트 확인", l.version));
+                        self.update_status();
+                        if manual {
+                            let notes: String = l.notes.lines().filter(|x| !x.trim().is_empty()).take(8).collect::<Vec<_>>().join("\n");
+                            let t = format!("새 버전 {}이(가) 있습니다. (지금 {})\n\n{}\n\n지금 받아서 설치할까요?\n설치하는 동안 SID Finder 가 잠시 꺼집니다.", l.version, update::CURRENT, notes);
+                            if ask(self.hwnd, &t) {
+                                self.updating = true;
+                                self.set_temp_status("업데이트 받는 중…");
+                                let h = self.hwnd.0 as isize;
+                                std::thread::spawn(move || {
+                                    let mut last = 0u64;
+                                    let r = update::download(&l, |got, total| {
+                                        if total > 0 && got * 20 / total != last {
+                                            last = got * 20 / total;
+                                            post_update(h, UpdMsg::Progress(got, total));
+                                        }
+                                    });
+                                    post_update(h, UpdMsg::Downloaded(r));
+                                });
+                            }
+                        }
+                    }
+                    Ok(_) => {
+                        self.update_note = None;
+                        self.update_status();
+                        if manual {
+                            msg(self.hwnd, &format!("최신 버전입니다. ({})", update::CURRENT));
+                        }
+                    }
+                    Err(e) => {
+                        self.update_status();
+                        if manual && ask(self.hwnd, &format!("업데이트를 확인할 수 없습니다: {e}\n\n다운로드 페이지를 열까요?")) {
+                            update::open_releases_page();
+                        }
+                    }
+                }
+            }
+            UpdMsg::Progress(got, total) => {
+                self.set_temp_status(&format!("업데이트 받는 중… {}%", got * 100 / total.max(1)));
+            }
+            UpdMsg::Downloaded(r) => {
+                self.updating = false;
+                match r {
+                    Ok(path) => {
+                        self.save_window();
+                        crate::source::save(&self.sh);
+                        let p = wide(&path.to_string_lossy());
+                        let ok = unsafe { ShellExecuteW(self.hwnd, w!("open"), PCWSTR(p.as_ptr()), None, None, SW_SHOWNORMAL) }.0 as isize > 32;
+                        if ok {
+                            self.quit();
+                        } else {
+                            self.update_status();
+                            msg(self.hwnd, "설치를 시작하지 못했습니다. (관리자 권한 확인 창에서 취소했을 수 있어요)");
+                        }
+                    }
+                    Err(e) => {
+                        self.update_status();
+                        if ask(self.hwnd, &format!("업데이트를 받지 못했습니다: {e}\n\n다운로드 페이지를 열까요?")) {
+                            update::open_releases_page();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn set_filter(&mut self, i: usize) {
         self.st.filter = i as u8;
         self.refresh_buttons();
@@ -1125,6 +1231,11 @@ impl App {
                     add(C_EXPORT, "결과 내보내기(&E)...\tCtrl+S", false, false);
                     sep();
                     add(C_DRIVES, "색인할 드라이브·폴더(&I)...", false, false);
+                    let up = match &self.update_note {
+                        Some(_) => "업데이트 확인(&U)... — 새 버전 있음".to_string(),
+                        None => format!("업데이트 확인(&U)...  (지금 {})", update::CURRENT),
+                    };
+                    add(C_UPDATE, &up, false, false);
                     add(C_SETTINGS, "설정(&P)...\tCtrl+P", false, false);
                     sep();
                     add(C_HIDE, "창 닫기(트레이로)(&W)\tCtrl+W", false, false);
@@ -1230,6 +1341,7 @@ impl App {
             C_COPY_NAME => self.copy_selected(true),
             C_EXPORT => self.export(),
             C_DRIVES | C_SETTINGS => self.show_info(),
+            C_UPDATE => self.check_update(true),
             C_HIDE => self.hide(),
             C_QUIT => self.quit(),
             C_PREVIEW => {
@@ -1487,6 +1599,14 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         let _ = KillTimer(hwnd, TIMER_REFRESH);
                         a.run_search(false);
                     }
+                    TIMER_UPDATE => {
+                        // 하루 한 번만, 알리기만 함 (설치는 직접 고름)
+                        let _ = KillTimer(hwnd, TIMER_UPDATE);
+                        SetTimer(hwnd, TIMER_UPDATE, 6 * 3600 * 1000, None);
+                        if now_secs() - a.st.update_checked > 86_400 {
+                            a.check_update(false);
+                        }
+                    }
                     _ => {}
                 }
                 LRESULT(0)
@@ -1559,6 +1679,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 if a.sh.pending_refresh.swap(false, Ordering::SeqCst) {
                     SetTimer(hwnd, TIMER_REFRESH, 300, None);
                 }
+                LRESULT(0)
+            }
+            WM_UPDATE => {
+                let m = Box::from_raw(lp.0 as *mut UpdMsg);
+                a.on_update(*m);
                 LRESULT(0)
             }
             WM_THUMB => {
@@ -1794,6 +1919,27 @@ fn set_clipboard(hwnd: HWND, text: &str) {
         }
         let _ = CloseClipboard();
     }
+}
+
+enum UpdMsg {
+    Checked { manual: bool, result: Result<update::Latest, String> },
+    Progress(u64, u64),
+    Downloaded(Result<std::path::PathBuf, String>),
+}
+
+fn post_update(h: isize, m: UpdMsg) {
+    unsafe {
+        let _ = PostMessageW(HWND(h as *mut c_void), WM_UPDATE, WPARAM(0), LPARAM(Box::into_raw(Box::new(m)) as isize));
+    }
+}
+
+fn now_secs() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+fn ask(hwnd: HWND, text: &str) -> bool {
+    let t = wide(text);
+    unsafe { MessageBoxW(hwnd, PCWSTR(t.as_ptr()), w!("SID Finder 업데이트"), MB_YESNO | MB_ICONQUESTION) == IDYES }
 }
 
 fn msg(hwnd: HWND, text: &str) {

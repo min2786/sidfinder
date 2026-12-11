@@ -292,7 +292,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "sidfinder-app"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "embed-resource",
  "sidfinder-index",
@@ -313,7 +313,7 @@ dependencies = [
 
 [[package]]
 name = "sidfinder-index"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "memchr",
  "regex",
@@ -321,7 +321,7 @@ dependencies = [
 
 [[package]]
 name = "sidfinder-ntfs"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "sidfinder-index",
  "windows",
@@ -329,7 +329,7 @@ dependencies = [
 
 [[package]]
 name = "sidfinder-svc"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "sidfinder-index",
  "sidfinder-ntfs",

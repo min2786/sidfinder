@@ -13,7 +13,7 @@ sidfinder-index = { path = "../index" }
 sidfinder-ntfs = { path = "../ntfs" }
 
 [target.'cfg(windows)'.dependencies]
-windows = { workspace = true, features = ["Win32_UI_Controls_Dialogs", "Win32_Graphics_Imaging"] }
+windows = { workspace = true, features = ["Win32_UI_Controls_Dialogs", "Win32_Graphics_Imaging", "Win32_Networking_WinInet"] }
 
 [build-dependencies]
 embed-resource = "2"

@@ -22,11 +22,13 @@ pub struct Settings {
     pub h: i32,
     pub maximized: bool,
     pub cols: [i32; 4],
+    /// 마지막 업데이트 확인 (유닉스 초)
+    pub update_checked: i64,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { view: 0, group: true, preview: true, filter: 0, case: false, whole_word: false, match_path: false, diacritics: false, regex: false, sort: 0, desc: false, x: -1, y: -1, w: 1180, h: 760, maximized: false, cols: [300, 420, 100, 150] }
+        Settings { view: 0, group: true, preview: true, filter: 0, case: false, whole_word: false, match_path: false, diacritics: false, regex: false, sort: 0, desc: false, x: -1, y: -1, w: 1180, h: 760, maximized: false, cols: [300, 420, 100, 150], update_checked: 0 }
     }
 }
 
@@ -56,6 +58,7 @@ impl Settings {
         for (k, c) in s.cols.iter_mut().enumerate() {
             *c = i(&format!("col{k}"), *c).clamp(40, 2000);
         }
+        s.update_checked = m.get("update_checked").and_then(|v| v.parse().ok()).unwrap_or(0);
         s
     }
 
@@ -83,6 +86,7 @@ impl Settings {
         for (k, c) in self.cols.iter().enumerate() {
             t.push_str(&format!("col{k}={c}\n"));
         }
+        t.push_str(&format!("update_checked={}\n", self.update_checked));
         let _ = std::fs::write(data_dir().join("settings.ini"), t);
     }
 }
