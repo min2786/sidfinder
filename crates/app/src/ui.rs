@@ -88,6 +88,7 @@ const TIMER_SEARCH: usize = 1;
 const TIMER_PLAY: usize = 2;
 const TIMER_REFRESH: usize = 3;
 const TIMER_UPDATE: usize = 4;
+const TIMER_ZOOM: usize = 5;
 
 const PREVIEW_KEY: u64 = 1 << 63;
 const TBM_GETPOS: u32 = 0x0400;
@@ -735,12 +736,12 @@ impl App {
                 }
                 let cap = (12_000_000 / (px * px * 4)).clamp(64, 1500);
                 self.himl = ImageList_Create(px, px, ILC_COLOR32, cap, 16);
-                // 0번: 빈 자리 (섬네일을 받는 동안)
-                for _ in 0..cap {
-                    let b = crate::thumbs::make(&Request { gen: 0, key: 0, path: String::new(), size: px, badge: None, warn: None });
-                    ImageList_Add(self.himl, b, None);
-                    let _ = DeleteObject(b);
-                }
+                // 0번: 빈 자리 (섬네일을 받는 동안). 나머지 칸은 개수만 늘려 두고 받을 때 채움
+                let b = crate::thumbs::make(&Request { gen: 0, key: 0, path: String::new(), size: px, badge: None, warn: None });
+                ImageList_Add(self.himl, b, None);
+                let _ = ImageList_SetImageCount(self.himl, cap as u32);
+                let _ = ImageList_Replace(self.himl, 0, b, None);
+                let _ = DeleteObject(b);
                 self.free = (1..cap).collect();
                 self.thumb_px = px;
                 self.slots.clear();
@@ -773,9 +774,12 @@ impl App {
         let z = self.st.view as i32 + if up { 1 } else { -1 };
         let z = z.clamp(0, 9) as u8;
         if z != self.st.view {
+            // 휠을 빠르게 굴리면 마지막 단계만 적용 (중간 단계마다 섬네일을 새로 만들지 않음)
             self.st.view = z;
-            self.apply_view();
-            self.run_search(false);
+            self.refresh_buttons();
+            unsafe {
+                let _ = SetTimer(self.hwnd, TIMER_ZOOM, 70, None);
+            }
         }
     }
 
@@ -835,11 +839,8 @@ impl App {
             let _ = DeleteObject(d.bmp);
             self.slots.insert(d.key, slot);
             self.lru.push_back(d.key);
-            // 해당 줄 다시 그리기
-            let id = (d.key & 0xFFFF_FFFF) as u32;
-            if let Some(pos) = self.rows.iter().position(|&x| x == id) {
-                send(self.list, LVM_REDRAWITEMS, pos, pos as isize);
-            }
+            // 다시 그리기 (여러 장이 와도 한 번에 그려짐; 결과 전체를 뒤지지 않음)
+            let _ = InvalidateRect(self.list, None, false);
         }
     }
 
@@ -1197,7 +1198,6 @@ impl App {
     fn set_view(&mut self, v: u8) {
         self.st.view = v;
         self.apply_view();
-        self.run_search(false);
     }
     fn toggle_group(&mut self) {
         self.st.group = !self.st.group;
@@ -1652,6 +1652,13 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     TIMER_SEARCH => {
                         let _ = KillTimer(hwnd, TIMER_SEARCH);
                         a.run_search(true);
+                    }
+                    TIMER_ZOOM => {
+                        let _ = KillTimer(hwnd, TIMER_ZOOM);
+                        a.apply_view();
+                        if let Some(i) = a.selected_index() {
+                            send(a.list, LVM_ENSUREVISIBLE, i, 0);
+                        }
                     }
                     TIMER_PLAY => {
                         if a.pv_frames.len() > 1 {

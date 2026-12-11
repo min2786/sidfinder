@@ -148,6 +148,48 @@ fn shell_pixels(path: &str, size: i32) -> Option<(i32, i32, Vec<u8>)> {
     }
 }
 
+/// 받은 그림 보관 (Ctrl+휠로 크기를 바꿀 때 셸에서 다시 받지 않도록). 최대 약 160MB
+struct Cache {
+    map: std::collections::HashMap<String, (i32, Arc<(i32, i32, Vec<u8>)>)>,
+    order: std::collections::VecDeque<String>,
+    bytes: usize,
+}
+static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
+const CACHE_MAX: usize = 160 << 20;
+
+fn cached_pixels(path: &str, size: i32) -> Option<Arc<(i32, i32, Vec<u8>)>> {
+    if path.is_empty() {
+        return None; // 빈 칸
+    }
+    {
+        let mut g = CACHE.lock().unwrap();
+        if let Some(c) = g.as_mut() {
+            if let Some((got, px)) = c.map.get(path) {
+                // 받은 크기가 충분하거나, 원본 자체가 작아서 더 커질 수 없으면 그대로 사용
+                if *got >= size || (px.0 < *got && px.1 < *got) {
+                    return Some(px.clone());
+                }
+            }
+        }
+    }
+    let px = Arc::new(shell_pixels(path, size)?);
+    let mut g = CACHE.lock().unwrap();
+    let c = g.get_or_insert_with(|| Cache { map: Default::default(), order: Default::default(), bytes: 0 });
+    if let Some((_, old)) = c.map.insert(path.to_string(), (size, px.clone())) {
+        c.bytes -= old.2.len();
+    } else {
+        c.order.push_back(path.to_string());
+    }
+    c.bytes += px.2.len();
+    while c.bytes > CACHE_MAX {
+        let Some(k) = c.order.pop_front() else { break };
+        if let Some((_, old)) = c.map.remove(&k) {
+            c.bytes -= old.2.len();
+        }
+    }
+    Some(px)
+}
+
 /// 양선형 보간으로 크기 바꾸기 (BGRA)
 fn resample(src: &[u8], sw: i32, sh: i32, dw: i32, dh: i32) -> Vec<u8> {
     if sw == dw && sh == dh {
@@ -222,12 +264,13 @@ pub fn make(req: &Request) -> HBITMAP {
         }
         let inset = if req.badge.is_some() { (n / 28).max(3) } else { 0 };
         let inner = n - inset * 2;
-        if let Some((sw, sh, spx)) = shell_pixels(&req.path, inner) {
+        if let Some(src) = cached_pixels(&req.path, inner) {
+            let (sw, sh, spx) = (src.0, src.1, &src.2);
             // 칸에 맞게 크기 조절 (원본 줄 폭을 지켜서 — 줄무늬 방지)
             let k = (inner as f32 / sw as f32).min(inner as f32 / sh as f32).min(4.0);
             let w = ((sw as f32 * k).round() as i32).clamp(1, inner);
             let h = ((sh as f32 * k).round() as i32).clamp(1, inner);
-            let px = resample(&spx, sw, sh, w, h);
+            let px = resample(spx, sw, sh, w, h);
             let ox = inset * 2 + (inner - w) / 2 - inset;
             let oy = inset + (inner - h) / 2;
             let any_alpha = px.chunks_exact(4).any(|p| p[3] != 0);
