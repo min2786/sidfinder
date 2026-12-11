@@ -818,6 +818,7 @@ impl App {
             }
         });
         let want = self.st.preview && sid.is_some();
+        let mut need_img = false;
         if let Some(s) = sid {
             if s != self.pv_sid {
                 self.pv_sid = s;
@@ -829,7 +830,7 @@ impl App {
                 send(self.track, TBM_SETRANGEMIN, 0, 0);
                 send(self.track, TBM_SETRANGEMAX, 1, (self.pv_frames.len().max(1) - 1) as isize);
                 send(self.track, TBM_SETPOS, 1, 0);
-                self.request_preview();
+                need_img = true;
             }
         } else {
             self.pv_sid = NONE;
@@ -838,6 +839,10 @@ impl App {
         if want != self.pv_on {
             self.pv_on = want;
             self.layout();
+        }
+        // 창 크기가 정해진 뒤에 그림 요청 (작게 받지 않도록)
+        if need_img && self.pv_on {
+            self.request_preview();
         }
         unsafe {
             let _ = InvalidateRect(self.preview, None, true);
@@ -1638,6 +1643,9 @@ extern "system" fn preview_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             WM_ERASEBKGND => LRESULT(1),
             WM_SIZE => {
                 a.layout_preview();
+                if a.pv_on && a.pv_sid != NONE {
+                    a.request_preview();
+                }
                 LRESULT(0)
             }
             WM_COMMAND => {
