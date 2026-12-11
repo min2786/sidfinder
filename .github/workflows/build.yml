@@ -55,7 +55,7 @@ jobs:
           $ws = New-Object -ComObject WScript.Shell
           $null = $ws.AppActivate("SID Finder"); Start-Sleep 1
           Shot "1_start"
-          $ws.SendKeys("003_261202"); Start-Sleep 3
+          $ws.SendKeys("^f"); $ws.SendKeys("003_261202"); Start-Sleep 3
           Shot "2_search_details"
           $ws.SendKeys("^+1"); Start-Sleep 6
           Shot "3_thumbs_xl"

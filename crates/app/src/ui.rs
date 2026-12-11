@@ -1695,6 +1695,19 @@ extern "system" fn list_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: 
             app().zoom(delta > 0);
             return LRESULT(0);
         }
+        // 목록에서 글자를 치면 검색창으로 (Everything 처럼)
+        if msg == WM_CHAR && wp.0 >= 32 && wp.0 != 127 && has_app() && GetKeyState(VK_CONTROL.0 as i32) >= 0 {
+            let e = app().edit;
+            let _ = SetFocus(e);
+            let n = GetWindowTextLengthW(e) as isize;
+            send(e, EM_SETSEL, n as usize, n);
+            send(e, WM_CHAR, wp.0, lp.0);
+            return LRESULT(0);
+        }
+        if msg == WM_KEYDOWN && wp.0 as u16 == VK_BACK.0 && has_app() {
+            let _ = SetFocus(app().edit);
+            return DefSubclassProc(app().edit, msg, wp, lp);
+        }
         DefSubclassProc(hwnd, msg, wp, lp)
     }
 }
