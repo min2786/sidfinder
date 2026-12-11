@@ -59,7 +59,7 @@ jobs:
           Shot "2_search_details"
           $ws.SendKeys("^+1"); Start-Sleep 6
           Shot "3_thumbs_xl"
-          $ws.SendKeys("{DOWN}"); Start-Sleep 3
+          $ws.SendKeys("{DOWN}"); $ws.SendKeys("{RIGHT}"); Start-Sleep 4
           Shot "4_preview"
           $ws.SendKeys("^+6"); $ws.SendKeys("^a"); $ws.SendKeys("exe"); Start-Sleep 3
           Shot "5_exe"

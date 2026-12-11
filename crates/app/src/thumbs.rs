@@ -8,7 +8,7 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
-use windows::Win32::UI::Shell::{IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK, SIIGBF_RESIZETOFIT};
+use windows::Win32::UI::Shell::{IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK, SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 pub struct Request {
@@ -85,12 +85,52 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// 셸에서 그림 받기 → 픽셀 (BGRA, 위에서 아래)
+const IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "bmp", "gif", "tif", "tiff", "jxr", "wdp", "ico", "webp", "heic"];
+
+/// 그림 파일은 직접 디코딩 (탐색기 섬네일이 꺼져 있거나 없을 때도 보이게)
+fn wic_pixels(path: &str, size: i32) -> Option<(i32, i32, Vec<u8>)> {
+    use windows::Win32::Graphics::Imaging::*;
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+    let ext = path.rsplit('.').next()?.to_lowercase();
+    if !IMAGE_EXTS.contains(&ext.as_str()) {
+        return None;
+    }
+    unsafe {
+        let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let p = wide(path);
+        let dec = f.CreateDecoderFromFilename(PCWSTR(p.as_ptr()), None, windows::Win32::Foundation::GENERIC_READ, WICDecodeMetadataCacheOnDemand).ok()?;
+        let frame = dec.GetFrame(0).ok()?;
+        let (mut w, mut h) = (0u32, 0u32);
+        frame.GetSize(&mut w, &mut h).ok()?;
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let k = (size as f32 / w as f32).min(size as f32 / h as f32).min(1.0);
+        let (tw, th) = (((w as f32 * k).round() as u32).max(1), ((h as f32 * k).round() as u32).max(1));
+        let sc = f.CreateBitmapScaler().ok()?;
+        sc.Initialize(&frame, tw, th, WICBitmapInterpolationModeFant).ok()?;
+        let conv = f.CreateFormatConverter().ok()?;
+        conv.Initialize(&sc, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
+        let mut px = vec![0u8; (tw * th * 4) as usize];
+        conv.CopyPixels(std::ptr::null(), tw * 4, &mut px).ok()?;
+        Some((tw as i32, th as i32, px))
+    }
+}
+
+/// 셸에서 그림 받기 → 픽셀 (BGRA, 위에서 아래). 그림 파일은 섬네일, 없으면 직접 디코딩, 그 밖은 아이콘
 fn shell_pixels(path: &str, size: i32) -> Option<(i32, i32, Vec<u8>)> {
     unsafe {
         let p = wide(path);
         let f: IShellItemImageFactory = SHCreateItemFromParsingName(PCWSTR(p.as_ptr()), None).ok()?;
-        let hb = f.GetImage(SIZE { cx: size, cy: size }, SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK).ok()?;
+        let hb = match f.GetImage(SIZE { cx: size, cy: size }, SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK | SIIGBF_THUMBNAILONLY) {
+            Ok(b) => b,
+            Err(_) => {
+                if let Some(px) = wic_pixels(path, size) {
+                    return Some(px);
+                }
+                f.GetImage(SIZE { cx: size, cy: size }, SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK).ok()?
+            }
+        };
         let mut bm = BITMAP::default();
         GetObjectW(hb, std::mem::size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut _));
         let (w, h) = (bm.bmWidth, bm.bmHeight);
