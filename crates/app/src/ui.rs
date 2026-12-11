@@ -10,6 +10,7 @@ use crate::settings::Settings;
 use crate::shared::*;
 use crate::thumbs::{Done, Request, Worker};
 use crate::update;
+use sidfinder_ntfs::{error, info};
 use sidfinder_index::query::{parse, Filter, Options};
 use sidfinder_index::search::{search, SortKey};
 use sidfinder_index::seq;
@@ -80,6 +81,7 @@ const C_MENU_S: usize = 364;
 const C_ESC: usize = 365;
 const C_TRAY_SHOW: usize = 370;
 const C_UPDATE: usize = 371;
+const C_LOGS: usize = 372;
 
 const HOTKEY_ID: i32 = 1;
 const TIMER_SEARCH: usize = 1;
@@ -112,6 +114,8 @@ struct App {
     hot: HWND,
     font: HFONT,
     font_bold: HFONT,
+    icon_font: HFONT,
+    fluent: bool,
     dpi: u32,
     st: Settings,
     rows: Vec<u32>,
@@ -189,6 +193,10 @@ pub fn run() {
             std::mem::forget(_m);
         }
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        sidfinder_ntfs::log::init(&crate::source::data_dir().join("logs"), "sidfinder");
+        sidfinder_ntfs::log::install_panic_hook();
+        info!("SID Finder {} 시작", update::CURRENT);
+        let _ = info_os();
         let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
         let icc = INITCOMMONCONTROLSEX { dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES | ICC_STANDARD_CLASSES | ICC_WIN95_CLASSES };
         let _ = InitCommonControlsEx(&icc);
@@ -237,6 +245,8 @@ pub fn run() {
             hot: HWND::default(),
             font: HFONT::default(),
             font_bold: HFONT::default(),
+            icon_font: HFONT::default(),
+            fluent: false,
             dpi: GetDpiForWindow(hwnd).max(96),
             st,
             rows: vec![],
@@ -340,10 +350,26 @@ impl App {
             }
             let mut ncm = NONCLIENTMETRICSW { cbSize: std::mem::size_of::<NONCLIENTMETRICSW>() as u32, ..Default::default() };
             let _ = SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS.0, ncm.cbSize, Some(&mut ncm as *mut _ as *mut c_void), 0, self.dpi);
-            self.font = CreateFontIndirectW(&ncm.lfMessageFont);
-            let mut b = ncm.lfMessageFont;
+            // Everything 처럼: 윈도우 메뉴 글꼴(한국어 윈도우 = 맑은 고딕 9pt), ClearType 로 또렷하게
+            let mut lf = ncm.lfMenuFont;
+            if lf.lfHeight == 0 {
+                lf = ncm.lfMessageFont;
+            }
+            let face: Vec<u16> = "맑은 고딕".encode_utf16().collect();
+            lf.lfFaceName = [0; 32];
+            lf.lfFaceName[..face.len()].copy_from_slice(&face);
+            lf.lfQuality = CLEARTYPE_QUALITY;
+            lf.lfWeight = 400;
+            self.font = CreateFontIndirectW(&lf);
+            let mut b = lf;
             b.lfWeight = 700;
             self.font_bold = CreateFontIndirectW(&b);
+            if !self.icon_font.is_invalid() {
+                let _ = DeleteObject(self.icon_font);
+            }
+            let (f, fl) = icons::make_font(self.s(16));
+            self.icon_font = f;
+            self.fluent = fl;
         }
     }
 
@@ -356,6 +382,7 @@ impl App {
 
     fn create_children(&mut self, hinst: HINSTANCE) {
         self.make_fonts();
+        info!("아이콘 글꼴: {}", if self.icon_font.is_invalid() { "없음(선으로 그림)" } else if self.fluent { "Segoe Fluent Icons" } else { "Segoe MDL2 Assets" });
         unsafe {
             // 메뉴 버튼 + 아이콘 버튼 (직접 그림)
             for (i, name) in ["파일(F)", "보기(V)", "검색(S)"].iter().enumerate() {
@@ -1035,6 +1062,7 @@ impl App {
         for &id in &self.rows {
             csv.push_str(&format!("{},{},{},{}\r\n", q(self.row_text(id, 0)), q(self.row_text(id, 1)), q(self.row_text(id, 2)), q(self.row_text(id, 3))));
         }
+        info!("결과 내보내기: {}개 → {path}", self.rows.len());
         if std::fs::write(&path, csv).is_err() {
             msg(self.hwnd, "저장하지 못했습니다.");
         }
@@ -1049,7 +1077,8 @@ impl App {
         };
         let vols: Vec<String> = ix.vols.iter().map(|v| v.label.clone()).collect();
         let t = format!(
-            "색인 방식: {mode}\n색인한 곳: {}\n항목: {}개 · 시퀀스 묶음: {}개\n메모리: {} MB\n\n색인 파일: {}\n\n모든 NTFS 고정 드라이브를 자동으로 색인합니다.",
+            "SID Finder {}\n\n색인 방식: {mode}\n색인한 곳: {}\n항목: {}개 · 시퀀스 묶음: {}개\n메모리: {} MB\n\n색인 파일: {}\n로그: 파일 › 로그 폴더 열기\n\n모든 NTFS 고정 드라이브를 자동으로 색인합니다.",
+            update::CURRENT,
             vols.join(", "),
             fmt_num(ix.alive_count as u64),
             fmt_num(ix.seqs.len() as u64),
@@ -1084,6 +1113,10 @@ impl App {
     fn on_update(&mut self, m: UpdMsg) {
         match m {
             UpdMsg::Checked { manual, result } => {
+                match &result {
+                    Ok(l) => info!("업데이트 확인({}): 최신 {} / 지금 {}", if manual { "직접" } else { "자동" }, l.version, update::CURRENT),
+                    Err(e) => error!("업데이트 확인 실패: {e}"),
+                }
                 self.st.update_checked = now_secs();
                 self.st.save();
                 match result {
@@ -1132,6 +1165,7 @@ impl App {
                 self.updating = false;
                 match r {
                     Ok(path) => {
+                        info!("업데이트 설치 파일 받음: {}", path.display());
                         self.save_window();
                         crate::source::save(&self.sh);
                         let p = wide(&path.to_string_lossy());
@@ -1144,6 +1178,7 @@ impl App {
                         }
                     }
                     Err(e) => {
+                        error!("업데이트 받기 실패: {e}");
                         self.update_status();
                         if ask(self.hwnd, &format!("업데이트를 받지 못했습니다: {e}\n\n다운로드 페이지를 열까요?")) {
                             update::open_releases_page();
@@ -1204,6 +1239,27 @@ impl App {
     }
 
     fn popup_menu(&mut self, which: usize) {
+        // 메뉴가 펼쳐진 채 옆 메뉴로 마우스를 옮기거나 ←/→ 를 누르면 그 메뉴로 바꿔 펼침 (윈도우 메뉴 막대처럼)
+        let mut cur = which;
+        loop {
+            unsafe {
+                MENU_CUR = cur;
+                MENU_SWITCH = 0;
+                MENU_HOOK = SetWindowsHookExW(WH_MSGFILTER, Some(menu_hook), None, windows::Win32::System::Threading::GetCurrentThreadId()).unwrap_or_default();
+            }
+            self.popup_menu_once(cur);
+            let next = unsafe {
+                let _ = UnhookWindowsHookEx(MENU_HOOK);
+                MENU_SWITCH
+            };
+            if next == 0 {
+                break;
+            }
+            cur = next;
+        }
+    }
+
+    fn popup_menu_once(&mut self, which: usize) {
         unsafe {
             let m = CreatePopupMenu().unwrap();
             let add = |id: usize, text: &str, checked: bool, radio: bool| {
@@ -1236,6 +1292,7 @@ impl App {
                         None => format!("업데이트 확인(&U)...  (지금 {})", update::CURRENT),
                     };
                     add(C_UPDATE, &up, false, false);
+                    add(C_LOGS, "로그 폴더 열기(&L)", false, false);
                     add(C_SETTINGS, "설정(&P)...\tCtrl+P", false, false);
                     sep();
                     add(C_HIDE, "창 닫기(트레이로)(&W)\tCtrl+W", false, false);
@@ -1342,6 +1399,14 @@ impl App {
             C_EXPORT => self.export(),
             C_DRIVES | C_SETTINGS => self.show_info(),
             C_UPDATE => self.check_update(true),
+            C_LOGS => {
+                if let Some(d) = sidfinder_ntfs::log::dir() {
+                    let p = wide(&d.to_string_lossy());
+                    unsafe {
+                        ShellExecuteW(None, w!("open"), PCWSTR(p.as_ptr()), None, None, SW_SHOWNORMAL);
+                    }
+                }
+            }
             C_HIDE => self.hide(),
             C_QUIT => self.quit(),
             C_PREVIEW => {
@@ -1426,11 +1491,11 @@ impl App {
                 FrameRect(dc, &rc, fb);
                 let _ = DeleteObject(fb);
             }
-            let color = COLORREF(0x001E1E1E);
+            let color = COLORREF(0x00000000);
             let icon_px = self.s(18);
             match kind {
-                Btn::Filter(i) => icons::draw(dc, &rc, FILTER_ICONS[i], color, icon_px),
-                Btn::View(v) => icons::draw(dc, &rc, VIEW_ICONS[v as usize], color, icon_px),
+                Btn::Filter(i) => icons::draw_glyph(dc, &rc, FILTER_ICONS[i], color, self.icon_font, self.fluent, icon_px),
+                Btn::View(v) => icons::draw_glyph(dc, &rc, VIEW_ICONS[v as usize], color, self.icon_font, self.fluent, icon_px),
                 Btn::Group | Btn::Menu(_) => {
                     let mut t = [0u16; 64];
                     let n = GetWindowTextW(dis.hwndItem, &mut t) as usize;
@@ -1440,7 +1505,7 @@ impl App {
                     let mut r = rc;
                     if kind == Btn::Group {
                         let ir = RECT { left: rc.left + self.s(4), top: rc.top, right: rc.left + self.s(26), bottom: rc.bottom };
-                        icons::draw(dc, &ir, Icon::Group, color, self.s(16));
+                        icons::draw_glyph(dc, &ir, Icon::Group, color, self.icon_font, self.fluent, self.s(16));
                         r.left += self.s(26);
                         DrawTextW(dc, &mut t[..n], &mut r, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
                     } else {
@@ -1520,6 +1585,7 @@ impl App {
     }
 
     fn quit(&mut self) {
+        info!("SID Finder 끝냄");
         self.save_window();
         crate::source::save(&self.sh);
         unsafe {
@@ -1785,6 +1851,45 @@ extern "system" fn preview_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
     }
 }
 
+static mut MENU_CUR: usize = 0;
+static mut MENU_SWITCH: usize = 0;
+static mut MENU_HOOK: HHOOK = HHOOK(std::ptr::null_mut());
+const MENU_IDS: [usize; 3] = [ID_MENU_FILE, ID_MENU_VIEW, ID_MENU_SEARCH];
+
+/// 메뉴가 펼쳐져 있는 동안: 옆 메뉴 버튼 위로 가면 / ←→ 키면 그 메뉴로 바꿈
+extern "system" fn menu_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        if code == MSGF_MENU as i32 && has_app() {
+            let m = &*(lp.0 as *const MSG);
+            let cur = MENU_CUR;
+            let pos = MENU_IDS.iter().position(|&x| x == cur).unwrap_or(0);
+            let mut target = 0usize;
+            if m.message == WM_MOUSEMOVE {
+                let mut p = POINT::default();
+                let _ = GetCursorPos(&mut p);
+                let h = WindowFromPoint(p);
+                if let Some(&(_, Btn::Menu(id))) = app().buttons.iter().find(|(b, _)| *b == h) {
+                    if id != cur {
+                        target = id;
+                    }
+                }
+            } else if m.message == WM_KEYDOWN {
+                if m.wParam.0 as u16 == VK_RIGHT.0 {
+                    target = MENU_IDS[(pos + 1) % 3];
+                } else if m.wParam.0 as u16 == VK_LEFT.0 {
+                    target = MENU_IDS[(pos + 2) % 3];
+                }
+            }
+            if target != 0 {
+                MENU_SWITCH = target;
+                let _ = EndMenu();
+                return LRESULT(1);
+            }
+        }
+        CallNextHookEx(MENU_HOOK, code, wp, lp)
+    }
+}
+
 /// 도구 모음 버튼 마우스 올림 표시
 extern "system" fn hover_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
     unsafe {
@@ -1945,6 +2050,12 @@ fn now_secs() -> i64 {
 fn ask(hwnd: HWND, text: &str) -> bool {
     let t = wide(text);
     unsafe { MessageBoxW(hwnd, PCWSTR(t.as_ptr()), w!("SID Finder 업데이트"), MB_YESNO | MB_ICONQUESTION) == IDYES }
+}
+
+fn info_os() -> Option<()> {
+    let dpi = unsafe { GetDpiForSystem() };
+    info!("화면 배율 {}%", dpi * 100 / 96);
+    Some(())
 }
 
 fn msg(hwnd: HWND, text: &str) {

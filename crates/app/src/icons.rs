@@ -23,6 +23,68 @@ pub enum Icon {
     Group,
 }
 
+/// 윈도우 내장 아이콘 글꼴의 글자 (Windows 11: Segoe Fluent Icons, 10: Segoe MDL2 Assets)
+pub fn glyph(icon: Icon, fluent: bool) -> u16 {
+    match icon {
+        Icon::All => 0xE71D,                                // AllApps
+        Icon::Audio => 0xEC4F,                              // MusicNote
+        Icon::Archive => if fluent { 0xF012 } else { 0xE7B8 }, // ZipFolder / Package
+        Icon::Doc => 0xE8A5,                                // Document
+        Icon::Exe => 0xECAA,                                // AppIconDefault
+        Icon::Folder => 0xE8B7,                             // Folder
+        Icon::Picture => 0xE91B,                            // Photo
+        Icon::Video => 0xE714,                              // Video
+        Icon::Max => if fluent { 0xF2AE } else { 0xEB3C },  // 큐브 / Design
+        Icon::Ae => 0xE81E,                                 // MapLayers (레이어)
+        Icon::Cad => 0xED5E,                                // Ruler
+        Icon::ViewXL => 0xE739,                             // 큰 네모
+        Icon::ViewL => 0xE8A9,                              // ViewAll (2×2)
+        Icon::ViewM => if fluent { 0xF232 } else { 0xECA5 }, // GridViewSmall / Tiles
+        Icon::ViewDetails => 0xE8FD,                        // BulletedList
+        Icon::Group => 0xE8C8,                              // Copy (겹친 장)
+    }
+}
+
+/// 아이콘 글꼴 만들기 → (글꼴, Fluent 인지)
+pub fn make_font(px: i32) -> (HFONT, bool) {
+    unsafe {
+        for (name, fluent) in [("Segoe Fluent Icons", true), ("Segoe MDL2 Assets", false)] {
+            let w: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+            let f = CreateFontW(-px, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET.0 as u32, 0, 0, CLEARTYPE_QUALITY.0 as u32, 0, windows::core::PCWSTR(w.as_ptr()));
+            // 정말 그 글꼴이 있는지 확인 (없으면 다른 글꼴로 대체됨)
+            let dc = GetDC(None);
+            let old = SelectObject(dc, f);
+            let mut face = [0u16; 64];
+            let n = GetTextFaceW(dc, Some(&mut face)) as usize;
+            SelectObject(dc, old);
+            ReleaseDC(None, dc);
+            let got = String::from_utf16_lossy(&face[..n.saturating_sub(1).min(64)]);
+            if got.eq_ignore_ascii_case(name) {
+                return (f, fluent);
+            }
+            let _ = DeleteObject(f);
+        }
+        (HFONT::default(), false)
+    }
+}
+
+/// 아이콘 글꼴로 그리기 (없으면 선으로)
+pub fn draw_glyph(dc: HDC, rc: &RECT, icon: Icon, color: COLORREF, font: HFONT, fluent: bool, fallback_px: i32) {
+    if font.is_invalid() {
+        draw(dc, rc, icon, color, fallback_px);
+        return;
+    }
+    unsafe {
+        let old = SelectObject(dc, font);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, color);
+        let mut t = [glyph(icon, fluent)];
+        let mut r = *rc;
+        DrawTextW(dc, &mut t, &mut r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        SelectObject(dc, old);
+    }
+}
+
 struct P {
     dc: HDC,
     x: f32,

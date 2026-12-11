@@ -4,6 +4,7 @@
 use crate::shared::{post_index_changed, set_status, Shared};
 use sidfinder_index::{Index, RawRecord};
 use sidfinder_ntfs::proto::*;
+use sidfinder_ntfs::{error, info, warn};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Write};
 use std::path::PathBuf;
@@ -34,6 +35,9 @@ pub fn save(shared: &Shared) {
     });
     if matches!(ok, Ok(true)) {
         let _ = std::fs::rename(&tmp, db_path());
+        info!("색인 저장: {}개", ix.alive_count);
+    } else {
+        error!("색인 저장 실패");
     }
     shared.dirty.store(false, Ordering::SeqCst);
 }
@@ -224,6 +228,7 @@ fn run(shared: Arc<Shared>) {
     if let Ok(f) = File::open(db_path()) {
         if let Ok(ix) = Index::load(&mut BufReader::with_capacity(4 << 20, f)) {
             let n = ix.alive_count;
+            info!("저장된 색인 불러옴: {}개, {} ms", n, t.elapsed().as_millis());
             *shared.ix.lock().unwrap() = ix;
             post_index_changed(&shared);
             set_status(&shared, format!("저장된 색인 {}개 불러옴 ({} ms) · 변경 확인 중…", n, t.elapsed().as_millis()));
@@ -241,6 +246,7 @@ fn run(shared: Arc<Shared>) {
         folders_once(&shared);
     };
     shared.mode.store(mode as u8, Ordering::SeqCst);
+    info!("색인 방식: {} · 드라이브 {:?}", match mode { Mode::Service => "서비스", Mode::Direct => "직접(관리자)", Mode::Folders => "사용자 폴더" }, drives.iter().map(|d| d.0).collect::<Vec<_>>());
 
     // 3) 드라이브마다 저장된 상태로 따라잡을 수 있는지
     let can_catch_up = {
@@ -251,6 +257,8 @@ fn run(shared: Arc<Shared>) {
     };
     if !can_catch_up {
         full_load(&shared, mode, &drives);
+    } else {
+        info!("저장된 색인에서 변경 기록으로 따라잡기");
     }
 
     // 4) 드라이브마다 변경 지켜보기
@@ -290,7 +298,11 @@ fn full_load(shared: &Arc<Shared>, mode: Mode, drives: &[(char, u64)]) {
             Mode::Service => svc_mft(*letter),
             _ => direct_mft(*letter),
         };
-        let Some(m) = mft else { continue };
+        let Some(m) = mft else {
+            error!("{letter}: 드라이브를 읽지 못함");
+            continue;
+        };
+        info!("{letter}: {}개 읽음", m.recs.len());
         let vol = ix.add_volume(&format!("{letter}:"));
         ix.bulk_load(vol, &m.recs);
         let v = &mut ix.vols[vol as usize];
@@ -304,11 +316,13 @@ fn full_load(shared: &Arc<Shared>, mode: Mode, drives: &[(char, u64)]) {
     shared.dirty.store(true, Ordering::SeqCst);
     post_index_changed(shared);
     set_status(shared, format!("색인 완료: {}개, {:.1}초", total, t.elapsed().as_secs_f32()));
+    info!("전체 색인 완료: {}개, {:.1}초", total, t.elapsed().as_secs_f32());
     save(shared);
 }
 
 fn watch(shared: Arc<Shared>, mode: Mode, vol: u16, letter: char) {
     let mut last_post = Instant::now() - Duration::from_secs(1);
+    let mut fails = 0u64;
     loop {
         let (journal, start) = {
             let ix = shared.ix.lock().unwrap();
@@ -321,6 +335,7 @@ fn watch(shared: Arc<Shared>, mode: Mode, vol: u16, letter: char) {
         };
         match r {
             Wait::Changes(ch, next) => {
+                fails = 0;
                 if ch.is_empty() && next == start {
                     std::thread::sleep(Duration::from_millis(200));
                     continue;
@@ -349,6 +364,7 @@ fn watch(shared: Arc<Shared>, mode: Mode, vol: u16, letter: char) {
                 }
             }
             Wait::Gone => {
+                warn!("{letter}: 변경 기록이 끊겨 다시 읽음");
                 // 기록이 끊김 → 이 드라이브만 다시 읽기
                 set_status(&shared, format!("{letter}: 변경 기록이 끊겨 다시 읽는 중…"));
                 let m = match mode {
@@ -375,7 +391,13 @@ fn watch(shared: Arc<Shared>, mode: Mode, vol: u16, letter: char) {
                 post_index_changed(&shared);
                 set_status(&shared, "색인됨 · 실시간".into());
             }
-            Wait::Fail => std::thread::sleep(Duration::from_secs(3)),
+            Wait::Fail => {
+                fails += 1;
+                if fails == 1 || fails % 100 == 0 {
+                    warn!("{letter}: 변경 기록 받기 실패 ({fails}번째) — 서비스 확인");
+                }
+                std::thread::sleep(Duration::from_secs(3))
+            }
         }
     }
 }
@@ -393,6 +415,7 @@ fn folders_once(shared: &Arc<Shared>) {
     ix.finish();
     *shared.ix.lock().unwrap() = ix;
     post_index_changed(shared);
+    warn!("서비스가 꺼져 있어 사용자 폴더만 색인: {}개", n);
     set_status(shared, format!("사용자 폴더 {}개 ({:.1}초) · 서비스가 켜지면 전체 드라이브로 바뀝니다", n, t.elapsed().as_secs_f32()));
     for _ in 0..24 {
         std::thread::sleep(Duration::from_secs(5));

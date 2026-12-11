@@ -38,7 +38,14 @@ mod win {
 
     pub const SERVICE_NAME: &str = "SIDFinderIndex";
 
+    fn log_dir() -> std::path::PathBuf {
+        let base = std::env::var("ProgramData").unwrap_or_else(|_| "C:\\ProgramData".into());
+        std::path::PathBuf::from(base).join("SID Finder").join("logs")
+    }
+
     pub fn main() {
+        sidfinder_ntfs::log::init(&log_dir(), "service");
+        sidfinder_ntfs::log::install_panic_hook();
         let args: Vec<String> = std::env::args().collect();
         match args.get(1).map(|s| s.as_str()) {
             Some("console") => {
@@ -114,7 +121,9 @@ mod win {
             process_id: None,
         };
         let _ = h.set_service_status(status(ServiceState::Running, ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN));
+        sidfinder_ntfs::info!("서비스 시작 (버전 {})", env!("CARGO_PKG_VERSION"));
         serve(stop);
+        sidfinder_ntfs::info!("서비스 멈춤");
         let _ = h.set_service_status(status(ServiceState::Stopped, ServiceControlAccept::empty()));
     }
 
@@ -215,6 +224,7 @@ mod win {
             }
             CMD_MFT => {
                 let letter = r8(&mut r)? as char;
+                let t0 = std::time::Instant::now();
                 let res = (|| -> Result<_, Error> {
                     let v = Volume::open(letter)?;
                     // 저널 위치를 먼저 잡아야 읽는 동안 생긴 변경을 놓치지 않음
@@ -225,6 +235,7 @@ mod win {
                 let mut w = BufWriter::with_capacity(1 << 20, &mut r);
                 match res {
                     Ok((jid, next, serial, recs)) => {
+                        sidfinder_ntfs::info!("{letter}: MFT 읽기 {}개, {} ms", recs.len(), t0.elapsed().as_millis());
                         w8(&mut w, OK)?;
                         w64(&mut w, jid)?;
                         w64(&mut w, next as u64)?;
@@ -234,7 +245,10 @@ mod win {
                             write_record(&mut w, rec)?;
                         }
                     }
-                    Err(_) => w8(&mut w, FAIL)?,
+                    Err(e) => {
+                        sidfinder_ntfs::error!("{letter}: MFT 읽기 실패: {e}");
+                        w8(&mut w, FAIL)?
+                    }
                 }
                 w.flush()?;
             }
@@ -262,8 +276,14 @@ mod win {
                             }
                         }
                     }
-                    Err(Error::JournalGone) => w8(&mut w, GONE)?,
-                    Err(_) => w8(&mut w, FAIL)?,
+                    Err(Error::JournalGone) => {
+                        sidfinder_ntfs::warn!("{letter}: 변경 기록이 끊김 → 프로그램이 다시 읽음");
+                        w8(&mut w, GONE)?
+                    }
+                    Err(e) => {
+                        sidfinder_ntfs::error!("{letter}: 변경 기록 읽기 실패: {e}");
+                        w8(&mut w, FAIL)?
+                    }
                 }
                 w.flush()?;
             }

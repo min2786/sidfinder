@@ -65,10 +65,15 @@ jobs:
           Shot "5_exe"
           $ws.SendKeys("%f"); Start-Sleep 1
           Shot "6_file_menu"
+          $ws.SendKeys("{RIGHT}"); Start-Sleep 1
+          Shot "6b_view_menu_by_arrow"
+          $ws.SendKeys("{LEFT}"); Start-Sleep 1
           $ws.SendKeys("u"); Start-Sleep 6
           Shot "7_update_check"
           $ws.SendKeys("{ENTER}")
           Get-ChildItem "$env:LOCALAPPDATA\SID Finder" | Format-Table Name,Length
+          Get-Content "$env:LOCALAPPDATA\SID Finder\logs\*.log" -Encoding UTF8 -ErrorAction SilentlyContinue
+          Get-Content "$env:ProgramData\SID Finder\logs\*.log" -Encoding UTF8 -ErrorAction SilentlyContinue
       - uses: actions/upload-artifact@v4
         if: always()
         with:
