@@ -1876,10 +1876,15 @@ extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: 
                     let _ = SetWindowTextW(hwnd, w!(""));
                     return LRESULT(0);
                 }
+                // 기본 입력칸은 Ctrl+A 를 모름 → 전체 선택
+                k if k == 'A' as u16 && GetKeyState(VK_CONTROL.0 as i32) < 0 => {
+                    send(hwnd, EM_SETSEL, 0, -1);
+                    return LRESULT(0);
+                }
                 _ => {}
             }
         }
-        if msg == WM_CHAR && (wp.0 == 13 || wp.0 == 27) {
+        if msg == WM_CHAR && (wp.0 == 13 || wp.0 == 27 || wp.0 == 1) {
             return LRESULT(0); // 삑 소리 없애기
         }
         DefSubclassProc(hwnd, msg, wp, lp)

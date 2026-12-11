@@ -1,4 +1,4 @@
-; SID Finder 설치 파일 (NSIS)
+﻿; SID Finder 설치 파일 (NSIS)
 Unicode true
 ManifestDPIAware true
 !include "MUI2.nsh"
