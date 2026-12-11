@@ -1,0 +1,452 @@
+//! 항목 저장소: 이름 저장소(원본·소문자), 부모 연결, 볼륨별 MFT 번호 → 항목 번호
+
+use crate::fold_into;
+
+pub const NONE: u32 = u32::MAX;
+
+pub const F_DIR: u16 = 1;
+pub const F_DELETED: u16 = 2;
+pub const F_HIDDEN: u16 = 4;
+pub const F_SYSTEM: u16 = 8;
+pub const F_ROOT: u16 = 16;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Entry {
+    pub parent: u32,
+    pub name_off: u32,
+    pub size: u64,
+    /// FILETIME
+    pub mtime: u64,
+    /// 시퀀스 묶음 번호 (없으면 NONE)
+    pub seq: u32,
+    pub name_len: u16,
+    pub flags: u16,
+    pub vol: u16,
+    pub _pad: u16,
+    /// 볼륨 안의 MFT 레코드 번호 (변경 반영용)
+    pub frn: u32,
+}
+
+impl Entry {
+    pub fn is_dir(&self) -> bool {
+        self.flags & F_DIR != 0
+    }
+    pub fn alive(&self) -> bool {
+        self.flags & F_DELETED == 0
+    }
+}
+
+/// MFT 등에서 읽은 날것의 항목 (부모는 MFT 번호로)
+#[derive(Clone, Debug)]
+pub struct RawRecord {
+    pub frn: u64,
+    pub parent_frn: u64,
+    pub name: String,
+    pub dir: bool,
+    pub hidden: bool,
+    pub system: bool,
+    pub size: u64,
+    pub mtime: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Volume {
+    /// "C:" 또는 폴더 경로(폴더 색인일 때)
+    pub label: String,
+    pub root: u32,
+    /// MFT 레코드 번호 → 항목 번호
+    pub frn_map: Vec<u32>,
+    pub journal_id: u64,
+    pub next_usn: i64,
+    pub serial: u64,
+}
+
+#[derive(Default)]
+pub struct Index {
+    pub entries: Vec<Entry>,
+    pub names: Vec<u8>,
+    pub lower: Vec<u8>,
+    pub vols: Vec<Volume>,
+    /// 살아 있는 항목의 이름순 (소문자 이름, 그다음 번호)
+    pub by_name: Vec<u32>,
+    pub seqs: Vec<crate::seq::SeqInfo>,
+    /// 경로순 순위 (필요할 때 계산)
+    pub(crate) path_rank: Option<Vec<u32>>,
+    pub(crate) seq_dirty: bool,
+    pub alive_count: usize,
+    /// 이름 저장소 안 버려진 바이트 (이름 바뀐 항목) — 저장할 때 정리
+    pub garbage: usize,
+}
+
+const ROOT_FRN: u64 = 5;
+
+impl Index {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn name(&self, id: u32) -> &str {
+        let e = &self.entries[id as usize];
+        // 저장할 때 항상 올바른 UTF-8 만 넣음
+        unsafe { std::str::from_utf8_unchecked(&self.names[e.name_off as usize..e.name_off as usize + e.name_len as usize]) }
+    }
+    pub fn lower_name(&self, id: u32) -> &[u8] {
+        let e = &self.entries[id as usize];
+        &self.lower[e.name_off as usize..e.name_off as usize + e.name_len as usize]
+    }
+
+    fn push_name(&mut self, name: &str) -> (u32, u16) {
+        let name = if name.len() > u16::MAX as usize { &name[..name.char_indices().take_while(|(i, _)| *i < 60000).last().map(|x| x.0).unwrap_or(0)] } else { name };
+        let off = self.names.len() as u32;
+        self.names.extend_from_slice(name.as_bytes());
+        fold_into(name, &mut self.lower);
+        debug_assert_eq!(self.names.len(), self.lower.len());
+        (off, name.len() as u16)
+    }
+
+    /// 볼륨(드라이브) 또는 색인할 폴더를 추가하고 뿌리 항목을 만든다
+    pub fn add_volume(&mut self, label: &str) -> u16 {
+        let vol = self.vols.len() as u16;
+        let (off, len) = self.push_name(label.trim_end_matches('\\'));
+        let id = self.entries.len() as u32;
+        self.entries.push(Entry { parent: NONE, name_off: off, name_len: len, flags: F_DIR | F_ROOT, vol, frn: ROOT_FRN as u32, seq: NONE, ..Default::default() });
+        let mut v = Volume { label: label.to_string(), root: id, ..Default::default() };
+        v.frn_map = vec![NONE; 6];
+        v.frn_map[ROOT_FRN as usize] = id;
+        self.vols.push(v);
+        self.alive_count += 1;
+        vol
+    }
+
+    fn map_set(map: &mut Vec<u32>, frn: u64, id: u32) {
+        let i = frn as usize;
+        if i >= map.len() {
+            map.resize(i + 1, NONE);
+        }
+        map[i] = id;
+    }
+
+    /// 한 볼륨의 전체 목록을 한꺼번에 넣는다 (부모가 뒤에 와도 됨). 끝나면 finish() 호출.
+    pub fn bulk_load(&mut self, vol: u16, recs: &[RawRecord]) {
+        let root = self.vols[vol as usize].root;
+        let start = self.entries.len();
+        self.entries.reserve(recs.len());
+        let est: usize = recs.iter().map(|r| r.name.len()).sum();
+        self.names.reserve(est);
+        self.lower.reserve(est);
+        let max_frn = recs.iter().map(|r| r.frn).max().unwrap_or(0) as usize;
+        {
+            let m = &mut self.vols[vol as usize].frn_map;
+            if m.len() <= max_frn {
+                m.resize(max_frn + 1, NONE);
+            }
+        }
+        for r in recs {
+            if r.frn == ROOT_FRN {
+                continue;
+            }
+            let (off, len) = self.push_name(&r.name);
+            let id = self.entries.len() as u32;
+            let mut flags = 0;
+            if r.dir {
+                flags |= F_DIR;
+            }
+            if r.hidden {
+                flags |= F_HIDDEN;
+            }
+            if r.system {
+                flags |= F_SYSTEM;
+            }
+            self.entries.push(Entry { parent: NONE, name_off: off, name_len: len, flags, vol, frn: r.frn as u32, size: if r.dir { 0 } else { r.size }, mtime: r.mtime, seq: NONE, _pad: 0 });
+            self.vols[vol as usize].frn_map[r.frn as usize] = id;
+        }
+        // 부모 연결
+        let map = &self.vols[vol as usize].frn_map;
+        let mut k = 0;
+        for r in recs {
+            if r.frn == ROOT_FRN {
+                continue;
+            }
+            let id = start + k;
+            k += 1;
+            let p = map.get(r.parent_frn as usize).copied().unwrap_or(NONE);
+            self.entries[id].parent = if p == NONE { root } else { p };
+        }
+        // 부모가 없는(지워진 폴더 밑) 항목, 순환은 뿌리로
+        self.alive_count += recs.iter().filter(|r| r.frn != ROOT_FRN).count();
+    }
+
+    /// 대량 적재 뒤: 이름순 정렬, 시퀀스 계산
+    pub fn finish(&mut self) {
+        self.rebuild_order();
+        crate::seq::rebuild(self);
+    }
+
+    pub fn rebuild_order(&mut self) {
+        let mut v: Vec<u32> = (0..self.entries.len() as u32).filter(|&i| self.entries[i as usize].alive()).collect();
+        let lower = &self.lower;
+        let ents = &self.entries;
+        let key = |i: &u32| {
+            let e = &ents[*i as usize];
+            &lower[e.name_off as usize..e.name_off as usize + e.name_len as usize]
+        };
+        // 병렬 정렬: 조각마다 정렬 후 병합
+        let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(16);
+        if v.len() > 200_000 && threads > 1 {
+            let chunk = v.len().div_ceil(threads);
+            std::thread::scope(|s| {
+                for part in v.chunks_mut(chunk) {
+                    s.spawn(move || part.sort_unstable_by(|a, b| key(a).cmp(key(b)).then(a.cmp(b))));
+                }
+            });
+            // k-way 병합
+            let parts: Vec<&[u32]> = v.chunks(chunk).collect();
+            let mut out = Vec::with_capacity(v.len());
+            let mut pos = vec![0usize; parts.len()];
+            let mut heap = std::collections::BinaryHeap::new();
+            for (pi, p) in parts.iter().enumerate() {
+                if !p.is_empty() {
+                    heap.push(std::cmp::Reverse((key(&p[0]), p[0], pi)));
+                }
+            }
+            while let Some(std::cmp::Reverse((_, id, pi))) = heap.pop() {
+                out.push(id);
+                pos[pi] += 1;
+                if let Some(n) = parts[pi].get(pos[pi]) {
+                    heap.push(std::cmp::Reverse((key(n), *n, pi)));
+                }
+            }
+            v = out;
+        } else {
+            v.sort_unstable_by(|a, b| key(a).cmp(key(b)).then(a.cmp(b)));
+        }
+        self.by_name = v;
+        self.path_rank = None;
+    }
+
+    fn order_pos(&self, id: u32) -> usize {
+        let k = self.lower_name(id);
+        self.by_name.partition_point(|&o| {
+            let ko = self.lower_name(o);
+            ko < k || (ko == k && o < id)
+        })
+    }
+
+    fn order_insert(&mut self, id: u32) {
+        let p = self.order_pos(id);
+        self.by_name.insert(p, id);
+    }
+
+    fn order_remove(&mut self, id: u32) {
+        let p = self.order_pos(id);
+        if self.by_name.get(p) == Some(&id) {
+            self.by_name.remove(p);
+        } else if let Some(i) = self.by_name.iter().position(|&x| x == id) {
+            self.by_name.remove(i);
+        }
+    }
+
+    // ───────── 실시간 변경 ─────────
+
+    pub fn id_of(&self, vol: u16, frn: u64) -> u32 {
+        self.vols[vol as usize].frn_map.get(frn as usize).copied().unwrap_or(NONE)
+    }
+
+    /// 새 항목 (이미 있으면 이름·부모·속성 갱신)
+    pub fn upsert(&mut self, vol: u16, r: &RawRecord) -> u32 {
+        let existing = self.id_of(vol, r.frn);
+        if existing != NONE && self.entries[existing as usize].alive() {
+            self.rename(vol, r.frn, r.parent_frn, &r.name);
+            self.update(vol, r.frn, r.size, r.mtime);
+            return existing;
+        }
+        let (off, len) = self.push_name(&r.name);
+        let id = self.entries.len() as u32;
+        let root = self.vols[vol as usize].root;
+        let p = self.id_of(vol, r.parent_frn);
+        let mut flags = 0;
+        if r.dir {
+            flags |= F_DIR;
+        }
+        if r.hidden {
+            flags |= F_HIDDEN;
+        }
+        if r.system {
+            flags |= F_SYSTEM;
+        }
+        self.entries.push(Entry { parent: if p == NONE { root } else { p }, name_off: off, name_len: len, flags, vol, frn: r.frn as u32, size: if r.dir { 0 } else { r.size }, mtime: r.mtime, seq: NONE, _pad: 0 });
+        Self::map_set(&mut self.vols[vol as usize].frn_map, r.frn, id);
+        self.order_insert(id);
+        self.alive_count += 1;
+        self.touched(id);
+        id
+    }
+
+    pub fn remove(&mut self, vol: u16, frn: u64) {
+        let id = self.id_of(vol, frn);
+        if id == NONE || !self.entries[id as usize].alive() || self.entries[id as usize].flags & F_ROOT != 0 {
+            return;
+        }
+        self.touched(id);
+        self.order_remove(id);
+        self.entries[id as usize].flags |= F_DELETED;
+        self.garbage += self.entries[id as usize].name_len as usize;
+        self.vols[vol as usize].frn_map[frn as usize] = NONE;
+        self.alive_count -= 1;
+    }
+
+    pub fn rename(&mut self, vol: u16, frn: u64, parent_frn: u64, name: &str) {
+        let id = self.id_of(vol, frn);
+        if id == NONE {
+            return;
+        }
+        let root = self.vols[vol as usize].root;
+        let p = self.id_of(vol, parent_frn);
+        let newp = if p == NONE { root } else { p };
+        if self.name(id) == name && self.entries[id as usize].parent == newp {
+            return;
+        }
+        self.touched(id);
+        self.order_remove(id);
+        if self.name(id) != name {
+            self.garbage += self.entries[id as usize].name_len as usize;
+            let (off, len) = self.push_name(name);
+            let e = &mut self.entries[id as usize];
+            e.name_off = off;
+            e.name_len = len;
+        }
+        self.entries[id as usize].parent = newp;
+        self.order_insert(id);
+        self.touched(id);
+        self.path_rank = None;
+    }
+
+    pub fn update(&mut self, vol: u16, frn: u64, size: u64, mtime: u64) {
+        let id = self.id_of(vol, frn);
+        if id == NONE {
+            return;
+        }
+        let e = &mut self.entries[id as usize];
+        if !e.is_dir() {
+            e.size = size;
+        }
+        if mtime != 0 {
+            e.mtime = mtime;
+        }
+        if e.seq != NONE {
+            self.seq_dirty = true;
+        }
+    }
+
+    fn touched(&mut self, id: u32) {
+        if crate::seq::is_frame_candidate(self.lower_name(id)) || self.entries[id as usize].seq != NONE {
+            self.seq_dirty = true;
+        }
+    }
+
+    /// 변경이 쌓였으면 시퀀스를 다시 계산 (화면 쪽에서 몇 초마다 호출)
+    pub fn refresh_if_dirty(&mut self) -> bool {
+        if self.seq_dirty {
+            crate::seq::rebuild(self);
+            return true;
+        }
+        false
+    }
+
+    // ───────── 경로 ─────────
+
+    pub fn path_into(&self, id: u32, out: &mut String) {
+        out.clear();
+        let mut chain: [u32; 256] = [NONE; 256];
+        let mut n = 0;
+        let mut cur = id;
+        while cur != NONE && n < 256 {
+            chain[n] = cur;
+            n += 1;
+            cur = self.entries[cur as usize].parent;
+        }
+        for i in (0..n).rev() {
+            out.push_str(self.name(chain[i]));
+            if i > 0 || self.entries[chain[i] as usize].flags & F_ROOT != 0 {
+                out.push('\\');
+            }
+        }
+        if n > 1 && out.ends_with('\\') {
+            out.pop();
+        }
+    }
+
+    pub fn path(&self, id: u32) -> String {
+        let mut s = String::new();
+        self.path_into(id, &mut s);
+        s
+    }
+
+    /// 항목이 들어 있는 폴더 경로 (Everything 의 "경로" 열)
+    pub fn dir_path(&self, id: u32) -> String {
+        let p = self.entries[id as usize].parent;
+        if p == NONE {
+            String::new()
+        } else {
+            self.path(p)
+        }
+    }
+
+    /// 소문자 전체 경로 (검색용)
+    pub fn lower_path_into(&self, id: u32, out: &mut Vec<u8>) {
+        out.clear();
+        let mut chain: [u32; 256] = [NONE; 256];
+        let mut n = 0;
+        let mut cur = id;
+        while cur != NONE && n < 256 {
+            chain[n] = cur;
+            n += 1;
+            cur = self.entries[cur as usize].parent;
+        }
+        for i in (0..n).rev() {
+            out.extend_from_slice(self.lower_name(chain[i]));
+            if i > 0 {
+                out.push(b'\\');
+            }
+        }
+    }
+
+    pub fn path_ranks(&mut self) -> &Vec<u32> {
+        if self.path_rank.is_none() {
+            let mut ids: Vec<u32> = self.by_name.clone();
+            let paths: Vec<Vec<u8>> = {
+                let mut buf = Vec::new();
+                ids.iter()
+                    .map(|&i| {
+                        let p = self.entries[i as usize].parent;
+                        if p == NONE {
+                            Vec::new()
+                        } else {
+                            self.lower_path_into(p, &mut buf);
+                            buf.clone()
+                        }
+                    })
+                    .collect()
+            };
+            let mut idx: Vec<usize> = (0..ids.len()).collect();
+            idx.sort_by(|&a, &b| paths[a].cmp(&paths[b]).then(a.cmp(&b)));
+            let mut rank = vec![u32::MAX; self.entries.len()];
+            for (r, &i) in idx.iter().enumerate() {
+                rank[ids[i] as usize] = r as u32;
+            }
+            ids.clear();
+            self.path_rank = Some(rank);
+        }
+        self.path_rank.as_ref().unwrap()
+    }
+
+    pub fn memory_bytes(&self) -> usize {
+        self.entries.capacity() * std::mem::size_of::<Entry>()
+            + self.names.capacity()
+            + self.lower.capacity()
+            + self.by_name.capacity() * 4
+            + self.vols.iter().map(|v| v.frn_map.capacity() * 4).sum::<usize>()
+            + self.seqs.capacity() * std::mem::size_of::<crate::seq::SeqInfo>()
+    }
+}

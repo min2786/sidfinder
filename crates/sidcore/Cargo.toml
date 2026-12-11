@@ -1,6 +1,6 @@
 [package]
 name = "sidfinder-core"
-version.workspace = true
+version = "0.1.0"
 edition.workspace = true
 description = "SID Finder 스캔·색인 엔진"
 

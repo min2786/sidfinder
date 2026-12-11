@@ -1,0 +1,17 @@
+[package]
+name = "sidfinder-svc"
+version.workspace = true
+edition.workspace = true
+description = "SID Finder 색인 서비스 (NTFS MFT·USN 을 일반 권한 프로그램에 전달)"
+
+[[bin]]
+name = "sidfinder-svc"
+path = "src/main.rs"
+
+[dependencies]
+sidfinder-ntfs = { path = "../ntfs" }
+sidfinder-index = { path = "../index" }
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true }
+windows-service = "0.7"

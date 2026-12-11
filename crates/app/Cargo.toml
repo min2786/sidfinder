@@ -1,0 +1,4 @@
+[package]
+name = "sidfinder-app"
+version.workspace = true
+edition.workspace = true

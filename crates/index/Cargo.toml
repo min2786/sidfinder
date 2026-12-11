@@ -1,0 +1,9 @@
+[package]
+name = "sidfinder-index"
+version.workspace = true
+edition.workspace = true
+description = "SID Finder 메모리 색인·검색 엔진"
+
+[dependencies]
+memchr = "2"
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }

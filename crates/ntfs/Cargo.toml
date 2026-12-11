@@ -1,0 +1,11 @@
+[package]
+name = "sidfinder-ntfs"
+version.workspace = true
+edition.workspace = true
+description = "NTFS MFT 직접 읽기와 USN 변경 기록"
+
+[dependencies]
+sidfinder-index = { path = "../index" }
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true }

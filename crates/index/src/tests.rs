@@ -1,0 +1,224 @@
+use crate::query::{parse, Filter, Options};
+use crate::search::{search, SortKey};
+use crate::seq;
+use crate::store::{Index, RawRecord};
+
+const NOW: u64 = 134_100_000_000_000_000; // 2025년 무렵
+
+fn rec(frn: u64, parent: u64, name: &str, dir: bool, size: u64) -> RawRecord {
+    RawRecord { frn, parent_frn: parent, name: name.into(), dir, hidden: false, system: false, size, mtime: NOW - frn * 1000 }
+}
+
+fn sample() -> Index {
+    let mut ix = Index::new();
+    let v = ix.add_volume("C:");
+    let mut r = vec![
+        rec(100, 5, "work", true, 0),
+        rec(101, 100, "규원테크", true, 0),
+        rec(102, 101, "bio", true, 0),
+        rec(103, 102, "003_261202.max", false, 40 << 20),
+        rec(104, 102, "render", true, 0),
+        rec(105, 104, "003_261202", true, 0),
+        rec(106, 100, "momos", true, 0),
+        rec(107, 106, "노빌리티_260410.max", false, 250 << 20),
+        rec(108, 106, "01.png", false, 3 << 20),
+        rec(109, 106, "Readme.TXT", false, 100),
+    ];
+    for n in 0..120u64 {
+        if (61..=63).contains(&n) {
+            continue;
+        }
+        r.push(rec(1000 + n, 105, &format!("003_261202_{n:04}.png"), false, 10 << 20));
+    }
+    for n in 1..=8u64 {
+        r.push(rec(2000 + n, 106, &format!("new ({n}).png"), false, 1 << 20));
+    }
+    ix.bulk_load(v, &r);
+    ix.finish();
+    ix
+}
+
+fn q(ix: &mut Index, s: &str, f: Filter, group: bool) -> Vec<String> {
+    let qq = parse(s, f, Options::default(), NOW, 540);
+    let r = search(ix, &qq, SortKey::Name, false, group);
+    r.rows
+        .iter()
+        .map(|&id| {
+            let e = ix.entries[id as usize];
+            if group && e.seq != crate::NONE {
+                seq::display_name(ix, e.seq)
+            } else {
+                ix.name(id).to_string()
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn paths() {
+    let ix = sample();
+    let id = ix.id_of(0, 103);
+    assert_eq!(ix.path(id), "C:\\work\\규원테크\\bio\\003_261202.max");
+    assert_eq!(ix.dir_path(id), "C:\\work\\규원테크\\bio");
+    assert_eq!(ix.path(ix.vols[0].root), "C:\\");
+    assert_eq!(ix.dir_path(ix.id_of(0, 100)), "C:\\");
+}
+
+#[test]
+fn sequences_group() {
+    let mut ix = sample();
+    assert_eq!(ix.seqs.len(), 2);
+    let all = q(&mut ix, "png", Filter::All, false);
+    assert_eq!(all.len(), 117 + 8 + 1);
+    let g = q(&mut ix, "png", Filter::All, true);
+    assert!(g.contains(&"003_261202_[0000-0119].png".to_string()), "{g:?}");
+    assert!(g.contains(&"new ([1-8]).png".to_string()), "{g:?}");
+    assert!(g.contains(&"01.png".to_string()));
+    assert_eq!(g.len(), 3);
+    let s = ix.seqs.iter().find(|s| s.digits == 4).unwrap();
+    assert_eq!((s.first, s.last, s.count, s.missing), (0, 119, 117, 3));
+    let sid = ix.entries[s.rep as usize].seq;
+    assert_eq!(seq::missing_list(&ix, sid, 10), vec![61, 62, 63]);
+    assert_eq!(seq::frame_name(&ix, sid, 7), "003_261202_0007.png");
+}
+
+#[test]
+fn filters_and_syntax() {
+    let mut ix = sample();
+    assert_eq!(q(&mut ix, "", Filter::Max, false), vec!["003_261202.max", "노빌리티_260410.max"]);
+    assert_eq!(q(&mut ix, "노빌리티", Filter::All, false), vec!["노빌리티_260410.max"]);
+    assert_eq!(q(&mut ix, "readme", Filter::All, false), vec!["Readme.TXT"]);
+    assert_eq!(q(&mut ix, "ext:txt;max size:>100mb", Filter::All, false), vec!["노빌리티_260410.max"]);
+    assert_eq!(q(&mut ix, "규원테크\\ max", Filter::All, false), vec!["003_261202.max"]);
+    assert_eq!(q(&mut ix, "*.max", Filter::All, false).len(), 2);
+    assert_eq!(q(&mut ix, "0?.png", Filter::All, false), vec!["01.png"]);
+    assert_eq!(q(&mut ix, "max|txt !노빌", Filter::All, false), vec!["003_261202.max", "Readme.TXT"]);
+    assert_eq!(q(&mut ix, "bio", Filter::Folder, false), vec!["bio"]);
+    assert!(q(&mut ix, "folder: work", Filter::All, false).contains(&"work".to_string()));
+    // 대소문자 구분
+    let qq = parse("readme", Filter::All, Options { case: true, ..Default::default() }, NOW, 540);
+    assert!(search(&mut ix, &qq, SortKey::Name, false, false).rows.is_empty());
+    // 전체 단어 일치
+    let qq = parse("261202", Filter::Max, Options { whole_word: true, ..Default::default() }, NOW, 540);
+    assert_eq!(search(&mut ix, &qq, SortKey::Name, false, false).rows.len(), 1);
+    // 정규식
+    let qq = parse(r"^\d{3}_\d{6}\.max$", Filter::All, Options { regex: true, ..Default::default() }, NOW, 540);
+    assert_eq!(search(&mut ix, &qq, SortKey::Name, false, false).rows.len(), 1);
+}
+
+#[test]
+fn sorting() {
+    let mut ix = sample();
+    let qq = parse("", Filter::Max, Options::default(), NOW, 540);
+    let r = search(&mut ix, &qq, SortKey::Size, true, false);
+    assert_eq!(ix.name(r.rows[0]), "노빌리티_260410.max");
+    let r = search(&mut ix, &qq, SortKey::Path, false, false);
+    assert_eq!(ix.name(r.rows[0]), "노빌리티_260410.max"); // C:\work\momos < C:\work\규원테크
+}
+
+#[test]
+fn live_changes() {
+    let mut ix = sample();
+    ix.upsert(0, &rec(3000, 106, "zz_new.max", false, 5));
+    assert_eq!(q(&mut ix, "zz_new", Filter::All, false), vec!["zz_new.max"]);
+    ix.rename(0, 3000, 102, "aa_renamed.max");
+    assert_eq!(q(&mut ix, "zz_new", Filter::All, false).len(), 0);
+    let id = ix.id_of(0, 3000);
+    assert_eq!(ix.dir_path(id), "C:\\work\\규원테크\\bio");
+    assert_eq!(ix.by_name.windows(2).filter(|w| ix.lower_name(w[0]) > ix.lower_name(w[1])).count(), 0);
+    ix.remove(0, 3000);
+    assert!(q(&mut ix, "aa_renamed", Filter::All, false).is_empty());
+    // 새 프레임 → 묶음 다시 계산
+    ix.upsert(0, &rec(1061, 105, "003_261202_0061.png", false, 10 << 20));
+    assert!(ix.refresh_if_dirty());
+    let s = ix.seqs.iter().find(|s| s.digits == 4).unwrap();
+    assert_eq!((s.count, s.missing), (118, 2));
+}
+
+#[test]
+fn save_load() {
+    let mut ix = sample();
+    ix.rename(0, 109, 106, "readme2.txt");
+    let mut buf = vec![];
+    ix.save(&mut buf).unwrap();
+    let mut ix2 = Index::load(&mut buf.as_slice()).unwrap();
+    assert_eq!(q(&mut ix2, "readme2", Filter::All, false), vec!["readme2.txt"]);
+    assert_eq!(ix2.seqs.len(), 2);
+    assert!(Index::load(&mut &buf[..100]).is_err());
+}
+
+#[test]
+fn dates() {
+    use crate::query::{civil, days_from_civil, parse_date};
+    let d = days_from_civil(2026, 12, 11);
+    assert_eq!(civil(d), (2026, 12, 11));
+    let now = d * 864_000_000_000 + 3 * 36_000_000_000; // 2026-12-11 03:00 UTC = 12:00 KST
+    let (a, b) = parse_date("today", now, 540).unwrap();
+    assert_eq!(b - a, 864_000_000_000);
+    assert!(a <= now && now < b);
+    assert!(parse_date("2026-12-01..2026-12-11", now, 540).is_some());
+    assert!(parse_date("261211", now, 540).is_some());
+}
+
+/// 100만 개 벤치마크: cargo test --release -p sidfinder-index bench -- --ignored --nocapture
+#[test]
+#[ignore]
+fn bench_million() {
+    let words = ["render", "scene", "final", "model", "texture", "노빌리티", "규원테크", "project", "backup", "image", "cam", "light", "축분", "bio", "city"];
+    let exts = ["png", "max", "jpg", "txt", "exr", "dll", "psd", "mp4", "aep", "stp"];
+    let mut recs = Vec::with_capacity(1_000_000);
+    let mut seed = 12345u64;
+    let mut rnd = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let dirs = 60_000u64;
+    for d in 0..dirs {
+        let parent = if d < 100 { 5 } else { 100 + rnd() % d };
+        recs.push(rec(100 + d, parent, &format!("{}_{}", words[(rnd() % 15) as usize], d), true, 0));
+    }
+    let mut frn = 100 + dirs;
+    while recs.len() < 1_000_000 {
+        let dir = 100 + rnd() % dirs;
+        if rnd() % 50 == 0 {
+            // 렌더 시퀀스 200장
+            for n in 0..200 {
+                recs.push(rec(frn, dir, &format!("shot_{dir}_{n:04}.png"), false, 8 << 20));
+                frn += 1;
+            }
+        } else {
+            let w = words[(rnd() % 15) as usize];
+            let x = exts[(rnd() % 10) as usize];
+            recs.push(rec(frn, dir, &format!("{w}_{}_{}.{x}", rnd() % 100000, frn), false, rnd() % (100 << 20)));
+            frn += 1;
+        }
+    }
+    let t = std::time::Instant::now();
+    let mut ix = Index::new();
+    let v = ix.add_volume("C:");
+    ix.bulk_load(v, &recs);
+    ix.finish();
+    println!("적재+정렬+시퀀스: {:?}, 항목 {}, 메모리 {} MB, 시퀀스 {}", t.elapsed(), ix.entries.len(), ix.memory_bytes() >> 20, ix.seqs.len());
+    for (s, f, g) in [("render", Filter::All, false), ("png", Filter::Picture, false), ("png", Filter::Picture, true), ("노빌리티 max", Filter::All, false), ("a", Filter::All, false), ("", Filter::All, false), ("bio\\ png", Filter::All, true), ("*.max", Filter::All, false)] {
+        let qq = parse(s, f, Options::default(), NOW, 540);
+        let r = search(&mut ix, &qq, SortKey::Name, false, g);
+        println!("검색 {:>14} {:?} 묶기={}: {:>8}개 → 줄 {:>8}, {:.1} ms", format!("{s:?}"), f, g, r.matched, r.rows.len(), r.micros as f64 / 1000.0);
+    }
+    let qq = parse("png", Filter::All, Options::default(), NOW, 540);
+    let r = search(&mut ix, &qq, SortKey::Size, true, true);
+    println!("크기순 정렬 png: {:.1} ms", r.micros as f64 / 1000.0);
+    let t = std::time::Instant::now();
+    let mut buf = vec![];
+    ix.save(&mut buf).unwrap();
+    let ts = t.elapsed();
+    let t = std::time::Instant::now();
+    let _ = Index::load(&mut buf.as_slice()).unwrap();
+    println!("저장 {:?} ({} MB), 불러오기 {:?}", ts, buf.len() >> 20, t.elapsed());
+    let t = std::time::Instant::now();
+    for i in 0..1000u64 {
+        ix.upsert(0, &rec(5_000_000 + i, 150, &format!("live_{i}.png"), false, 1));
+    }
+    println!("실시간 추가 1000개: {:?}", t.elapsed());
+}
