@@ -2,3 +2,18 @@
 name = "sidfinder-app"
 version.workspace = true
 edition.workspace = true
+description = "SID Finder — Everything 방식 파일 찾기 + 렌더 시퀀스 묶기"
+
+[[bin]]
+name = "sidfinder"
+path = "src/main.rs"
+
+[dependencies]
+sidfinder-index = { path = "../index" }
+sidfinder-ntfs = { path = "../ntfs" }
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_UI_Controls_Dialogs", "Win32_Graphics_Imaging"] }
+
+[build-dependencies]
+embed-resource = "2"

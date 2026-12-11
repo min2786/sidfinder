@@ -24,3 +24,70 @@ jobs:
         run: cargo build --release -p sidfinder-svc -p sidfinder-app
       - name: 실제 NTFS(C:) 읽기 측정
         run: target\release\sidfinder-svc.exe bench C
+      - name: 버전 읽기
+        id: ver
+        shell: bash
+        run: echo "v=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"(.*)".*/\1/')" >> "$GITHUB_OUTPUT"
+      - name: 설치 파일 만들기
+        shell: pwsh
+        run: |
+          $nsis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+          if (-not (Test-Path $nsis)) { choco install nsis -y --no-progress; $nsis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe" }
+          & $nsis /DVERSION=${{ steps.ver.outputs.v }} installer\sidfinder.nsi
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: 설치해서 화면 확인 (서비스 · 검색 · 섬네일)
+        shell: pwsh
+        run: |
+          Start-Process -Wait "target\SIDFinder_${{ steps.ver.outputs.v }}_setup.exe" -ArgumentList "/S"
+          Get-Service SIDFinderIndex | Format-List Name,Status
+          Get-Process sidfinder -ErrorAction SilentlyContinue | Stop-Process -Force
+          New-Item -ItemType Directory -Force shots | Out-Null
+          # 시험용 렌더 시퀀스
+          New-Item -ItemType Directory -Force C:\work\render\003_261202 | Out-Null
+          Add-Type -AssemblyName System.Drawing, System.Windows.Forms
+          for ($i=0; $i -lt 40; $i++) { if ($i -ge 21 -and $i -le 23) { continue }
+            $b = New-Object System.Drawing.Bitmap 320,180; $g=[System.Drawing.Graphics]::FromImage($b)
+            $g.Clear([System.Drawing.Color]::FromArgb(143,163,74)); $g.FillEllipse([System.Drawing.Brushes]::White, 20+$i*6, 50, 70, 70)
+            $b.Save(("C:\work\render\003_261202\003_261202_{0:D4}.png" -f $i)); $g.Dispose(); $b.Dispose() }
+          Start-Process "C:\Program Files\SID Finder\sidfinder.exe"
+          Start-Sleep 25
+          function Shot($name) { $s=[System.Windows.Forms.Screen]::PrimaryScreen.Bounds; $bmp=New-Object System.Drawing.Bitmap $s.Width,$s.Height; [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($s.Location,[System.Drawing.Point]::Empty,$s.Size); $bmp.Save("shots\$name.png") }
+          $ws = New-Object -ComObject WScript.Shell
+          $null = $ws.AppActivate("SID Finder"); Start-Sleep 1
+          Shot "1_start"
+          $ws.SendKeys("003_261202"); Start-Sleep 3
+          Shot "2_search_details"
+          $ws.SendKeys("^+1"); Start-Sleep 6
+          Shot "3_thumbs_xl"
+          $ws.SendKeys("{DOWN}"); Start-Sleep 3
+          Shot "4_preview"
+          $ws.SendKeys("^+6"); $ws.SendKeys("^a"); $ws.SendKeys("exe"); Start-Sleep 3
+          Shot "5_exe"
+          Get-ChildItem "$env:LOCALAPPDATA\SID Finder" | Format-Table Name,Length
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screenshots
+          path: shots/*.png
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SIDFinder-setup
+          path: target/SIDFinder_*_setup.exe
+      - name: 릴리스에 올리기
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[release]')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.ver.outputs.v }}
+          name: SID Finder ${{ steps.ver.outputs.v }}
+          target_commitish: ${{ github.sha }}
+          body: |
+            ## SID Finder ${{ steps.ver.outputs.v }} — Everything 방식 + 렌더 시퀀스 묶기
+            설치: 아래 `SIDFinder_${{ steps.ver.outputs.v }}_setup.exe` 를 내려받아 실행하세요 (관리자 권한 한 번 필요 — 색인 서비스 등록).
+            서명되지 않은 프로그램이라 "Windows의 PC 보호" 창이 뜨면 **추가 정보 → 실행** 을 누르세요.
+
+            - 모든 NTFS 드라이브를 MFT 로 직접 읽고 USN 변경 기록으로 실시간 갱신
+            - 같은 폴더의 연속 번호 이미지를 한 줄로 묶기 (Ctrl+G), 빠진 프레임 표시
+            - Ctrl+휠로 섬네일 10단계 (가장 작으면 자세히), 시퀀스 선택 시 미리보기·재생
+            - 어디서든 Ctrl+Alt+F
+          files: target/SIDFinder_*_setup.exe
+          overwrite_files: true

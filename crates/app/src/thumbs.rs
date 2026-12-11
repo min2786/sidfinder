@@ -1,0 +1,229 @@
+//! 섬네일: 윈도우 탐색기와 같은 섬네일(셸 캐시)을 별도 스레드에서 받아,
+//! 정사각형 그림으로 만들고(시퀀스면 장수 표시) 화면 스레드에 넘긴다.
+
+use crate::shared::WM_THUMB;
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, RECT, SIZE, WPARAM};
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+use windows::Win32::UI::Shell::{IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK, SIIGBF_RESIZETOFIT};
+use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+pub struct Request {
+    pub gen: u32,
+    pub key: u64,
+    pub path: String,
+    pub size: i32,
+    /// 시퀀스 장수 표시 (없으면 None)
+    pub badge: Option<String>,
+    pub warn: Option<String>,
+}
+
+pub struct Done {
+    pub gen: u32,
+    pub key: u64,
+    pub bmp: HBITMAP,
+}
+
+pub struct Worker {
+    tx: Sender<Request>,
+    pub gen: Arc<Mutex<u32>>,
+}
+
+impl Worker {
+    pub fn start(hwnd: HWND) -> Worker {
+        let (tx, rx) = channel::<Request>();
+        let gen = Arc::new(Mutex::new(0u32));
+        let g2 = gen.clone();
+        let h = hwnd.0 as isize;
+        // 두 스레드가 같은 큐를 나눠 받음
+        let rx: Arc<Mutex<Receiver<Request>>> = Arc::new(Mutex::new(rx));
+        for _ in 0..2 {
+            let rx = rx.clone();
+            let g2 = g2.clone();
+            std::thread::spawn(move || {
+                unsafe {
+                    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                }
+                loop {
+                    let req = {
+                        let r = rx.lock().unwrap();
+                        match r.recv() {
+                            Ok(x) => x,
+                            Err(_) => return,
+                        }
+                    };
+                    if req.gen != *g2.lock().unwrap() {
+                        continue; // 보기가 바뀌어 필요 없어짐
+                    }
+                    let bmp = make(&req);
+                    let done = Box::new(Done { gen: req.gen, key: req.key, bmp });
+                    unsafe {
+                        let _ = PostMessageW(HWND(h as *mut _), WM_THUMB, WPARAM(0), LPARAM(Box::into_raw(done) as isize));
+                    }
+                }
+            });
+        }
+        Worker { tx, gen }
+    }
+
+    pub fn request(&self, r: Request) {
+        let _ = self.tx.send(r);
+    }
+
+    /// 보기가 바뀌면 세대를 올려 밀린 요청을 버린다
+    pub fn bump(&self) -> u32 {
+        let mut g = self.gen.lock().unwrap();
+        *g = g.wrapping_add(1);
+        *g
+    }
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// 셸에서 그림 받기 → 픽셀 (BGRA, 위에서 아래)
+fn shell_pixels(path: &str, size: i32) -> Option<(i32, i32, Vec<u8>)> {
+    unsafe {
+        let p = wide(path);
+        let f: IShellItemImageFactory = SHCreateItemFromParsingName(PCWSTR(p.as_ptr()), None).ok()?;
+        let hb = f.GetImage(SIZE { cx: size, cy: size }, SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK).ok()?;
+        let mut bm = BITMAP::default();
+        GetObjectW(hb, std::mem::size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut _));
+        let (w, h) = (bm.bmWidth, bm.bmHeight);
+        let mut bi = BITMAPINFO::default();
+        bi.bmiHeader = BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() };
+        let mut px = vec![0u8; (w * h * 4) as usize];
+        let dc = GetDC(None);
+        let n = GetDIBits(dc, hb, 0, h as u32, Some(px.as_mut_ptr() as *mut _), &mut bi, DIB_RGB_COLORS);
+        ReleaseDC(None, dc);
+        let _ = DeleteObject(hb);
+        if n == 0 {
+            return None;
+        }
+        Some((w, h, px))
+    }
+}
+
+/// 정사각형 섬네일 만들기 (흰 바탕 가운데, 시퀀스면 뒤에 한 장 겹침 + 장수)
+pub fn make(req: &Request) -> HBITMAP {
+    let n = req.size;
+    unsafe {
+        let mut bi = BITMAPINFO::default();
+        bi.bmiHeader = BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: n, biHeight: -n, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() };
+        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+        let dc = CreateCompatibleDC(None);
+        let hb = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, None, 0).unwrap_or_default();
+        if hb.is_invalid() || bits.is_null() {
+            let _ = DeleteDC(dc);
+            return hb;
+        }
+        let canvas = std::slice::from_raw_parts_mut(bits as *mut u8, (n * n * 4) as usize);
+        // 바탕: 흰색
+        for c in canvas.chunks_exact_mut(4) {
+            c.copy_from_slice(&[255, 255, 255, 255]);
+        }
+        let inset = if req.badge.is_some() { (n / 28).max(3) } else { 0 };
+        let inner = n - inset * 2;
+        if let Some((w, h, px)) = shell_pixels(&req.path, inner) {
+            let w = w.min(inner);
+            let h = h.min(inner);
+            let ox = inset * 2 + (inner - w) / 2 - inset;
+            let oy = inset + (inner - h) / 2;
+            let any_alpha = px.chunks_exact(4).any(|p| p[3] != 0);
+            // 시퀀스: 뒤에 한 장 겹친 테두리
+            if req.badge.is_some() {
+                let (x0, y0, x1, y1) = (ox + inset, oy - inset, ox + w + inset, oy + h - inset);
+                for y in y0.max(0)..y1.min(n) {
+                    for x in x0.max(0)..x1.min(n) {
+                        let edge = y == y0 || x == x1 - 1;
+                        let o = ((y * n + x) * 4) as usize;
+                        let v: u8 = if edge { 170 } else { 232 };
+                        canvas[o..o + 4].copy_from_slice(&[v, v, v, 255]);
+                    }
+                }
+            }
+            for y in 0..h {
+                for x in 0..w {
+                    let s = ((y * w + x) * 4) as usize;
+                    let (cx, cy) = (ox + x, oy + y);
+                    if cx < 0 || cy < 0 || cx >= n || cy >= n {
+                        continue;
+                    }
+                    let d = ((cy * n + cx) * 4) as usize;
+                    let a = if any_alpha { px[s + 3] as u32 } else { 255 };
+                    for k in 0..3 {
+                        // 미리 곱해진 알파 위에 흰 바탕 합성
+                        let src = px[s + k] as u32;
+                        canvas[d + k] = (src + (255 * (255 - a)) / 255).min(255) as u8;
+                    }
+                }
+            }
+            if req.badge.is_some() {
+                // 얇은 테두리
+                for x in ox..ox + w {
+                    for &y in &[oy, oy + h - 1] {
+                        if x >= 0 && y >= 0 && x < n && y < n {
+                            let d = ((y * n + x) * 4) as usize;
+                            canvas[d..d + 3].copy_from_slice(&[150, 150, 150]);
+                        }
+                    }
+                }
+                for y in oy..oy + h {
+                    for &x in &[ox, ox + w - 1] {
+                        if x >= 0 && y >= 0 && x < n && y < n {
+                            let d = ((y * n + x) * 4) as usize;
+                            canvas[d..d + 3].copy_from_slice(&[150, 150, 150]);
+                        }
+                    }
+                }
+            }
+        }
+        // 장수 표시
+        let old = SelectObject(dc, hb);
+        if let Some(b) = req.badge.as_ref().filter(|b| !b.is_empty()) {
+            let fh = (n / 11).clamp(11, 18);
+            let font = CreateFontW(-fh, 0, 0, 0, 700, 0, 0, 0, DEFAULT_CHARSET.0 as u32, 0, 0, CLEARTYPE_QUALITY.0 as u32, 0, w!("Segoe UI"));
+            let of = SelectObject(dc, font);
+            let mut text = wide(b);
+            text.pop();
+            let mut r = RECT::default();
+            DrawTextW(dc, &mut text, &mut r, DT_CALCRECT | DT_SINGLELINE);
+            let pad = 4;
+            let bw = r.right - r.left + pad * 2;
+            let bh = r.bottom - r.top + 2;
+            let mut br = RECT { left: 4, top: n - bh - 4, right: 4 + bw, bottom: n - 4 };
+            let brush = CreateSolidBrush(COLORREF(0x0034D3B5)); // SID 라임 (BGR)
+            FillRect(dc, &br, brush);
+            let _ = DeleteObject(brush);
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, COLORREF(0x001E1E1E));
+            DrawTextW(dc, &mut text, &mut br, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            if let Some(wt) = &req.warn {
+                let mut t2 = wide(wt);
+                t2.pop();
+                let mut r2 = RECT::default();
+                DrawTextW(dc, &mut t2, &mut r2, DT_CALCRECT | DT_SINGLELINE);
+                let w2 = r2.right - r2.left + pad * 2;
+                let mut wr = RECT { left: br.right + 3, top: br.top, right: br.right + 3 + w2, bottom: br.bottom };
+                let b2 = CreateSolidBrush(COLORREF(0x00D6F1FF)); // 연한 주황
+                FillRect(dc, &wr, b2);
+                let _ = DeleteObject(b2);
+                SetTextColor(dc, COLORREF(0x0000538A));
+                DrawTextW(dc, &mut t2, &mut wr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            }
+            SelectObject(dc, of);
+            let _ = DeleteObject(font);
+        }
+        SelectObject(dc, old);
+        let _ = DeleteDC(dc);
+        // GDI 로 그린 글자는 알파가 0 → 모두 불투명으로
+        for c in canvas.chunks_exact_mut(4) {
+            c[3] = 255;
+        }
+        hb
+    }
+}
