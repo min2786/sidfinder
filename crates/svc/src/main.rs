@@ -53,6 +53,7 @@ mod win {
                 println!("SID Finder 색인 서비스 (콘솔) — {PIPE_NAME}");
                 serve(stop);
             }
+            Some("race") => race(args.get(2).and_then(|s| s.chars().next()).unwrap_or('C'), &args[3.min(args.len())..]),
             Some("bench") => bench(args.get(2).and_then(|s| s.chars().next()).unwrap_or('C')),
             _ => {
                 if let Err(e) = service_dispatcher::start(SERVICE_NAME, ffi_service_main) {
@@ -92,6 +93,33 @@ mod win {
         // 경로 확인 몇 개
         for &id in r.rows.iter().take(3) {
             println!("  {}", ix.path(id));
+        }
+    }
+
+    /// Everything 과 대결: C: 를 처음부터 색인하고, 같은 검색어를 5번씩 돌려 중간값 출력
+    fn race(letter: char, queries: &[String]) {
+        let t = std::time::Instant::now();
+        let v = Volume::open(letter).expect("관리자 권한 필요");
+        let recs = v.read_mft(|_, _| {}).expect("MFT");
+        let read = t.elapsed();
+        let mut ix = sidfinder_index::Index::new();
+        let vol = ix.add_volume(&format!("{letter}:"));
+        ix.bulk_load(vol, &recs);
+        ix.finish();
+        println!("RACE index items={} total_ms={} mft_ms={} mem_mb={}", recs.len(), t.elapsed().as_millis(), read.as_millis(), ix.memory_bytes() >> 20);
+        drop(recs);
+        for q in queries {
+            let mut times = Vec::new();
+            let mut n = 0;
+            for _ in 0..5 {
+                let t = std::time::Instant::now();
+                let qq = sidfinder_index::query::parse(q, sidfinder_index::Filter::All, Default::default(), 0, 540);
+                let r = sidfinder_index::search::search(&mut ix, &qq, sidfinder_index::SortKey::Name, false, false);
+                times.push(t.elapsed().as_secs_f64() * 1000.0);
+                n = r.matched;
+            }
+            times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            println!("RACE sid q=[{q}] count={n} ms={:.1}", times[2]);
         }
     }
 

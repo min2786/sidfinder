@@ -96,6 +96,7 @@ const TBM_GETPOS: u32 = 0x0400;
 #[derive(Clone, Copy, PartialEq)]
 enum Btn {
     Menu(usize),
+    #[allow(dead_code)]
     Filter(usize),
     View(u8),
     Group,
@@ -117,6 +118,7 @@ struct App {
     font_bold: HFONT,
     icon_font: HFONT,
     fluent: bool,
+    edit_frame: RECT,
     dpi: u32,
     st: Settings,
     rows: Vec<u32>,
@@ -256,6 +258,7 @@ pub fn run() {
             font_bold: HFONT::default(),
             icon_font: HFONT::default(),
             fluent: false,
+            edit_frame: RECT::default(),
             dpi: GetDpiForWindow(hwnd).max(96),
             st,
             rows: vec![],
@@ -379,7 +382,7 @@ impl App {
             if !self.icon_font.is_invalid() {
                 let _ = DeleteObject(self.icon_font);
             }
-            let (f, fl) = icons::make_font(self.s(16));
+            let (f, fl) = icons::make_font(self.s(14));
             self.icon_font = f;
             self.fluent = fl;
         }
@@ -401,10 +404,6 @@ impl App {
                 let h = self.child(w!("BUTTON"), name, WINDOW_STYLE(BS_OWNERDRAW as u32), WINDOW_EX_STYLE(0), ID_MENU_FILE + i, hinst);
                 self.buttons.push((h, Btn::Menu(ID_MENU_FILE + i)));
             }
-            for i in 0..FILTERS.len() {
-                let h = self.child(w!("BUTTON"), "", WINDOW_STYLE(BS_OWNERDRAW as u32), WINDOW_EX_STYLE(0), ID_FILTER0 + i, hinst);
-                self.buttons.push((h, Btn::Filter(i)));
-            }
             for i in 0..4u8 {
                 let h = self.child(w!("BUTTON"), "", WINDOW_STYLE(BS_OWNERDRAW as u32), WINDOW_EX_STYLE(0), ID_VIEW0 + i as usize, hinst);
                 self.buttons.push((h, Btn::View(i)));
@@ -416,7 +415,7 @@ impl App {
             }
 
             // 검색창
-            self.edit = self.child(w!("EDIT"), "", WINDOW_STYLE((ES_AUTOHSCROLL) as u32) | WS_TABSTOP, WS_EX_CLIENTEDGE, ID_EDIT, hinst);
+            self.edit = self.child(w!("EDIT"), "", WINDOW_STYLE((ES_AUTOHSCROLL) as u32) | WS_TABSTOP, WINDOW_EX_STYLE(0), ID_EDIT, hinst);
             let cue = wide("파일·폴더 이름 검색  (예: 003 png, ext:max, size:>1gb, dm:이번주, 규원테크\\ render)");
             send(self.edit, EM_SETCUEBANNER, 1, cue.as_ptr() as isize);
             let _ = SetWindowSubclass(self.edit, Some(edit_proc), 2, 0);
@@ -508,8 +507,9 @@ impl App {
             let parts = [w - self.s(560), w - self.s(300), -1];
             send(self.status, SB_SETPARTS, 3, parts.as_ptr() as isize);
 
-            let row = self.s(30);
-            let b = self.s(28);
+            // Everything 의 메뉴 줄 높이에 맞춤 (윈도우 메뉴 높이 + 여유 조금)
+            let b = (GetSystemMetricsForDpi(SM_CYMENU, self.dpi) + self.s(2)).max(self.s(22));
+            let row = b + self.s(2);
             let mut x = self.s(4);
             let y = self.s(1);
             let dc = GetDC(self.hwnd);
@@ -527,8 +527,6 @@ impl App {
                 };
                 // 구분선 자리
                 match kind {
-                    Btn::Filter(0) => x += self.s(13),
-                    Btn::Filter(8) => x += self.s(9),
                     Btn::View(0) => x += self.s(13),
                     Btn::Group => x += self.s(13),
                     _ => {}
@@ -537,12 +535,22 @@ impl App {
                 x += bw + self.s(1);
             }
             SelectObject(dc, of);
-            ReleaseDC(self.hwnd, dc);
 
-            let ey = row + self.s(3);
-            let eh = self.s(24);
-            let _ = MoveWindow(self.edit, self.s(6), ey, w - self.s(12), eh, true);
-            let top = ey + eh + self.s(5);
+            // 검색창: 회색 테두리 칸(부모가 그림) 안에 글자 높이만큼의 입력칸을 가운데로
+            let ey = row + self.s(2);
+            let eh = self.s(23);
+            let fh = {
+                let mut tm = TEXTMETRICW::default();
+                let o = SelectObject(dc, self.font);
+                let _ = GetTextMetricsW(dc, &mut tm);
+                SelectObject(dc, o);
+                tm.tmHeight
+            };
+            self.edit_frame = RECT { left: self.s(4), top: ey, right: w - self.s(4), bottom: ey + eh };
+            let _ = MoveWindow(self.edit, self.s(4) + self.s(5), ey + (eh - fh) / 2, w - self.s(8) - self.s(10), fh, true);
+            let top = ey + eh + self.s(4);
+            ReleaseDC(self.hwnd, dc);
+            let _ = InvalidateRect(self.hwnd, Some(&RECT { left: 0, top: 0, right: w, bottom: top }), true);
             let body_h = (h - sbh - top).max(0);
             let pw = if self.pv_on { self.s(330) } else { 0 };
             let _ = MoveWindow(self.list, 0, top, w - pw, body_h, true);
@@ -1545,19 +1553,29 @@ impl App {
         unsafe {
             let pen = CreateSolidBrush(COLORREF(0x00CCCCCC));
             let idx = |b: Btn| self.buttons.iter().find(|(_, k)| *k == b).map(|x| x.0);
-            for b in [Btn::Filter(0), Btn::Filter(8), Btn::View(0), Btn::Group] {
+            for b in [Btn::View(0), Btn::Group] {
                 if let Some(h) = idx(b) {
                     let mut r = RECT::default();
                     let _ = GetWindowRect(h, &mut r);
                     let mut p = POINT { x: r.left, y: r.top };
                     let _ = ScreenToClient(self.hwnd, &mut p);
-                    let gap = if b == Btn::Filter(8) { self.s(5) } else { self.s(7) };
+                    let gap = self.s(7);
                     let x = p.x - gap;
-                    let lr = RECT { left: x, top: p.y + self.s(5), right: x + 1, bottom: p.y + self.s(23) };
+                    let lr = RECT { left: x, top: p.y + self.s(3), right: x + 1, bottom: p.y + (r.bottom - r.top) - self.s(3) };
                     FillRect(hdc, &lr, pen);
                 }
             }
             let _ = DeleteObject(pen);
+            // 검색창 테두리: 회색 1px (윈도우 11 기본 입력칸의 파란 밑줄 대신, Everything 처럼)
+            let f = self.edit_frame;
+            if f.right > f.left {
+                let white = CreateSolidBrush(COLORREF(0x00FFFFFF));
+                FillRect(hdc, &f, white);
+                let _ = DeleteObject(white);
+                let line = CreateSolidBrush(COLORREF(if GetFocus() == self.edit { 0x00808080 } else { 0x00ABABAB }));
+                FrameRect(hdc, &f, line);
+                let _ = DeleteObject(line);
+            }
         }
     }
 
@@ -1665,6 +1683,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 if id == ID_EDIT && code == EN_CHANGE {
                     SetTimer(hwnd, TIMER_SEARCH, 40, None);
                 } else if id == ID_EDIT {
+                    if code == EN_SETFOCUS || code == EN_KILLFOCUS {
+                        let f = a.edit_frame;
+                        let _ = InvalidateRect(hwnd, Some(&f), true);
+                    }
                 } else {
                     a.command(id);
                 }

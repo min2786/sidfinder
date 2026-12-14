@@ -1,0 +1,51 @@
+name: race-vs-everything
+on:
+  push:
+    paths: ['.github/workflows/race.yml', 'crates/index/**', 'crates/ntfs/**', 'crates/svc/**']
+jobs:
+  race:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release -p sidfinder-svc
+      - name: Everything 설치
+        shell: pwsh
+        run: |
+          choco install everything es -y --no-progress | Select-Object -Last 5
+          Get-ChildItem "C:\Program Files\Everything" -ErrorAction SilentlyContinue | Format-Table Name
+          Get-Command es.exe -ErrorAction SilentlyContinue | Format-List Source
+      - name: 대결
+        shell: pwsh
+        run: |
+          $Q = @('png','exe','config','ext:dll','a','windows\ dll','size:>100mb','*.log')
+          $ev = "C:\Program Files\Everything\Everything.exe"
+          $es = (Get-Command es.exe).Source
+          # --- Everything: 색인 지우고 처음부터 ---
+          Get-Process Everything -ErrorAction SilentlyContinue | Stop-Process -Force
+          Start-Sleep 2
+          Get-ChildItem "$env:APPDATA\Everything","C:\Program Files\Everything","$env:LOCALAPPDATA\Everything" -Filter *.db -ErrorAction SilentlyContinue | Remove-Item -Force
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          Start-Process $ev -ArgumentList '-startup','-admin'
+          $prev = -1; $stable = 0
+          while ($sw.Elapsed.TotalSeconds -lt 180) {
+            $c = & $es -get-result-count "*" 2>$null
+            if ($c -match '^\d+$') { if ([int64]$c -eq $prev -and [int64]$c -gt 100000) { $stable++ } else { $stable = 0 }; $prev = [int64]$c }
+            if ($stable -ge 3) { break }
+            Start-Sleep -Milliseconds 250
+          }
+          $evIndexMs = [int]($sw.Elapsed.TotalMilliseconds - 750)  # 마지막 확인 대기 3번 빼기
+          $p = Get-Process Everything | Sort-Object WorkingSet64 -Descending | Select-Object -First 1
+          "RACE everything index items=$prev total_ms=$evIndexMs mem_mb=$([int]($p.WorkingSet64/1MB)) private_mb=$([int]($p.PrivateMemorySize64/1MB))"
+          # es.exe 자체 실행 시간 (빼기용)
+          $base = @(1..7 | % { (Measure-Command { & $es -get-everything-version | Out-Null }).TotalMilliseconds } | Sort-Object)[3]
+          "RACE es_overhead_ms=$([math]::Round($base,1))"
+          foreach ($q in $Q) {
+            $args2 = $q -split ' '
+            $t = @(1..5 | % { (Measure-Command { & $es -get-result-count @args2 | Out-Null }).TotalMilliseconds } | Sort-Object)[2]
+            $n = & $es -get-result-count @args2
+            "RACE everything q=[$q] count=$n ms=$([math]::Round($t - $base,1)) (raw $([math]::Round($t,1)))"
+          }
+          Get-Process Everything | Stop-Process -Force
+          # --- SID Finder 엔진 ---
+          & .\target\release\sidfinder-svc.exe race C @Q
