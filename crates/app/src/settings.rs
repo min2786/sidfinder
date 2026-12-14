@@ -7,6 +7,8 @@ use std::collections::HashMap;
 pub struct Settings {
     pub view: u8, // 확대 단계 0(자세히) ~ 9(가장 큰 섬네일)
     pub group: bool,
+    /// 폴더도 결과에 보이기 (기본: 파일만)
+    pub folders: bool,
     pub preview: bool,
     pub filter: u8,
     pub case: bool,
@@ -28,7 +30,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { view: 0, group: true, preview: true, filter: 0, case: false, whole_word: false, match_path: false, diacritics: false, regex: false, sort: 0, desc: false, x: -1, y: -1, w: 1180, h: 760, maximized: false, cols: [300, 420, 100, 150], update_checked: 0 }
+        Settings { view: 0, group: true, folders: false, preview: true, filter: 0, case: false, whole_word: false, match_path: false, diacritics: false, regex: false, sort: 0, desc: false, x: -1, y: -1, w: 1180, h: 760, maximized: false, cols: [300, 420, 100, 150], update_checked: 0 }
     }
 }
 
@@ -41,6 +43,7 @@ impl Settings {
         let i = |k: &str, d: i32| m.get(k).and_then(|v| v.parse().ok()).unwrap_or(d);
         s.view = i("zoom", 0).clamp(0, 9) as u8;
         s.group = b("group", true);
+        s.folders = b("folders", false);
         s.preview = b("preview", true);
         s.filter = i("filter", 0).clamp(0, 10) as u8;
         s.case = b("case", false);
@@ -65,9 +68,10 @@ impl Settings {
     pub fn save(&self) {
         let b = |v: bool| if v { 1 } else { 0 };
         let mut t = format!(
-            "zoom={}\ngroup={}\npreview={}\nfilter={}\ncase={}\nwhole_word={}\nmatch_path={}\ndiacritics={}\nregex={}\nsort={}\ndesc={}\nx={}\ny={}\nw={}\nh={}\nmaximized={}\n",
+            "zoom={}\ngroup={}\nfolders={}\npreview={}\nfilter={}\ncase={}\nwhole_word={}\nmatch_path={}\ndiacritics={}\nregex={}\nsort={}\ndesc={}\nx={}\ny={}\nw={}\nh={}\nmaximized={}\n",
             self.view,
             b(self.group),
+            b(self.folders),
             b(self.preview),
             self.filter,
             b(self.case),

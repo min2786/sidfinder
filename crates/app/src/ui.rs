@@ -63,6 +63,7 @@ const C_HIDE: usize = 307;
 const C_QUIT: usize = 308;
 const C_PREVIEW: usize = 310;
 const C_GROUP: usize = 311;
+const C_FOLDERS: usize = 312;
 const C_VIEW0: usize = 312; // ..315
 const C_SORT0: usize = 320; // ..323
 const C_REFRESH: usize = 325;
@@ -633,7 +634,10 @@ impl App {
         let now = ((now.dwHighDateTime as u64) << 32) | now.dwLowDateTime as u64;
         let mut tz = TIME_ZONE_INFORMATION::default();
         unsafe { GetTimeZoneInformation(&mut tz) };
-        let q = parse(&text, FILTERS[self.st.filter as usize], self.options(), now, -(tz.Bias as i64));
+        let mut q = parse(&text, FILTERS[self.st.filter as usize], self.options(), now, -(tz.Bias as i64));
+        if !self.st.folders {
+            q.files_only();
+        }
         self.query_err = q.error.clone();
         let sort = [SortKey::Name, SortKey::Path, SortKey::Size, SortKey::Date][self.st.sort as usize];
         let keep_sel = if reset { None } else { self.selected_index().and_then(|i| self.rows.get(i).copied()) };
@@ -1332,6 +1336,7 @@ impl App {
                 ID_MENU_VIEW => {
                     add(C_PREVIEW, "미리보기(&P) — 시퀀스 선택 시\tAlt+P", self.st.preview, false);
                     add(C_GROUP, "시퀀스 묶기(&Q)\tCtrl+G", self.st.group, false);
+                    add(C_FOLDERS, "폴더도 표시(&R)", self.st.folders, false);
                     sep();
                     for (i, n) in ["매우 큰 섬네일(&X)\tCtrl+Shift+1", "큰 섬네일(&L)\tCtrl+Shift+2", "중간 섬네일(&M)\tCtrl+Shift+3", "자세히(&D)\tCtrl+Shift+6"].iter().enumerate() {
                         add(C_VIEW0 + i, n, self.st.view == VIEW_ZOOM[i], true);
@@ -1445,6 +1450,11 @@ impl App {
                 self.update_preview_for_selection();
             }
             C_GROUP | ID_GROUP => self.toggle_group(),
+            C_FOLDERS => {
+                self.st.folders = !self.st.folders;
+                self.st.save();
+                self.run_search(false);
+            }
             x if (C_VIEW0..C_VIEW0 + 4).contains(&x) => self.set_view(VIEW_ZOOM[x - C_VIEW0]),
             x if (ID_VIEW0..ID_VIEW0 + 4).contains(&x) => self.set_view(VIEW_ZOOM[x - ID_VIEW0]),
             x if (C_SORT0..C_SORT0 + 4).contains(&x) => {

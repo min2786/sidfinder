@@ -125,6 +125,12 @@ pub struct Query {
 }
 
 impl Query {
+    /// 폴더는 빼고 파일만 (따로 폴더를 고른 검색은 그대로)
+    pub fn files_only(&mut self) {
+        if self.kind == Kind::Any {
+            self.kind = Kind::File;
+        }
+    }
     pub fn needs_path(&self) -> bool {
         self.terms.iter().any(|t| t.alts.iter().any(|a| a.path))
     }
