@@ -357,7 +357,7 @@ impl Index {
         self.entries.push(Entry { parent: if p == NONE { root } else { p }, name_off: off, name_len: len, flags, vol, frn: r.frn as u32, size: if r.dir { 0 } else { r.size }, mtime: r.mtime, seq: NONE, _pad: 0 });
         Self::map_set(&mut self.vols[vol as usize].frn_map, r.frn, id);
         if r.dir {
-            self.dirp = None; // 새 폴더 → 폴더 경로·순위 다시
+            self.add_dir_path(id); // 새 폴더 → 경로표에 하나만 덧붙임 (전체를 다시 만들지 않음)
         }
         self.order_insert(id);
         self.alive_count += 1;
@@ -539,6 +539,54 @@ impl Index {
 
     // ───────── 경로 ─────────
 
+    /// 새 폴더 하나를 경로표에 덧붙이기. 부모를 표에서 못 찾으면 표를 버림(다음에 새로 만듦)
+    fn add_dir_path(&mut self, id: u32) {
+        let Some(d) = self.dirp.as_mut() else { return };
+        let e = self.entries[id as usize];
+        let ps = match d.slot.get(e.parent as usize) {
+            Some(&s) if s != NONE => s,
+            _ => {
+                self.dirp = None;
+                return;
+            }
+        };
+        let r = e.name_off as usize..e.name_off as usize + e.name_len as usize;
+        let name = if d.case { &self.names[r] } else { &self.lower[r] };
+        let (pa, pl) = d.span[ps as usize];
+        let start = d.buf.len();
+        d.buf.extend_from_within(pa as usize..(pa + pl) as usize);
+        d.buf.push(b'\\');
+        d.buf.extend_from_slice(name);
+        let s = d.span.len() as u32;
+        d.span.push((start as u32, (d.buf.len() - start) as u32));
+        if d.slot.len() <= id as usize {
+            d.slot.resize(id as usize + 1, NONE);
+        }
+        d.slot[id as usize] = s;
+        // 경로순 목록에 끼워 넣기 (순위 숫자는 경로순 정렬할 때 다시 매김)
+        let key = |x: u32| {
+            let (a, l) = d.span[x as usize];
+            &d.buf[a as usize..(a + l) as usize]
+        };
+        let k = key(s);
+        let pos = d.order.partition_point(|&o| (key(o), o) < (k, s));
+        d.order.insert(pos, s);
+        d.rank_dirty = true;
+    }
+
+    /// 경로순 순위 다시 매기기 (폴더 수만큼, 빠름)
+    pub(crate) fn refresh_dir_rank(&mut self) {
+        if let Some(d) = self.dirp.as_mut() {
+            if d.rank_dirty {
+                d.rank.resize(d.span.len(), 0);
+                for (r, &s) in d.order.iter().enumerate() {
+                    d.rank[s as usize] = r as u32;
+                }
+                d.rank_dirty = false;
+            }
+        }
+    }
+
     /// 모든 폴더의 전체 경로를 한 저장소에 만들어 둠 (case=false 면 소문자)
     pub(crate) fn build_dir_paths(&mut self, case: bool) {
         if matches!(&self.dirp, Some(d) if d.case == case) {
@@ -588,7 +636,7 @@ impl Index {
         for (r, &s) in order.iter().enumerate() {
             rank[s as usize] = r as u32;
         }
-        self.dirp = Some(DirPaths { case, slot, span, buf, rank });
+        self.dirp = Some(DirPaths { case, slot, span, buf, rank, order, rank_dirty: false });
     }
 
     pub fn path_into(&self, id: u32, out: &mut String) {
@@ -667,6 +715,10 @@ pub(crate) struct DirPaths {
     pub buf: Vec<u8>,
     /// 폴더 칸 → 경로순 순위
     pub rank: Vec<u32>,
+    /// 경로순으로 늘어선 폴더 칸
+    pub order: Vec<u32>,
+    /// 새 폴더가 들어와 순위를 다시 매겨야 함
+    pub rank_dirty: bool,
 }
 
 #[derive(Clone, Debug, Default)]

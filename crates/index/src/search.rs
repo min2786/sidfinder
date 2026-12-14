@@ -175,12 +175,18 @@ fn fill_bits(n: usize, f: &(dyn Fn(u32, &mut Vec<u8>) -> bool + Sync)) -> Vec<u6
 /// 검색 전에 필요한 준비(폴더 경로·순위 캐시)가 이미 돼 있는지 — 안 됐으면 쓰기 잠금으로 prepare
 pub fn needs_prepare(ix: &Index, q: &Query, sort: SortKey) -> bool {
     let need = q.needs_path() || sort == SortKey::Path;
-    need && !matches!(&ix.dirp, Some(d) if d.case == q.case)
+    match &ix.dirp {
+        Some(d) if d.case == q.case => sort == SortKey::Path && d.rank_dirty,
+        _ => need,
+    }
 }
 
 pub fn prepare(ix: &mut Index, q: &Query, sort: SortKey) {
     if q.needs_path() || sort == SortKey::Path {
         ix.build_dir_paths(q.case);
+    }
+    if sort == SortKey::Path {
+        ix.refresh_dir_rank();
     }
 }
 
@@ -225,7 +231,7 @@ pub fn search_ro(ix: &Index, q: &Query, sort: SortKey, desc: bool, group: bool) 
             let d = ix.dirp.as_ref();
             let rank = |id: u32| -> u32 {
                 let p = ix.entries[id as usize].parent;
-                d.and_then(|d| d.of(p).map(|s| d.rank[s as usize])).unwrap_or(u32::MAX)
+                d.and_then(|d| d.of(p).and_then(|s| d.rank.get(s as usize).copied())).unwrap_or(u32::MAX)
             };
             let mut k: Vec<(u32, u32)> = rows.iter().enumerate().map(|(i, &id)| (rank(id), i as u32)).collect();
             k.sort_unstable();

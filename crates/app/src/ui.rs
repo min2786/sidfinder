@@ -2152,7 +2152,15 @@ extern "system" fn hover_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id:
 
 /// 목록: Ctrl+휠로 섬네일 크기 10단계
 extern "system" fn list_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
+    // 마우스를 누르면 목록 컨트롤이 "끌기인지" 보려고 자체 대기 루프를 돎 → 사용자를 기다리는 시간이라 재지 않음
+    let waits = matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_LBUTTONDBLCLK);
+    if waits {
+        crate::perf::modal_enter();
+    }
     let r = list_proc_inner(hwnd, msg, wp, lp, _id, _data);
+    if waits {
+        crate::perf::modal_exit();
+    }
     crate::perf::leave();
     r
 }

@@ -416,3 +416,42 @@ fn windows_system_area_hidden() {
     ix.end_batch();
     assert_eq!(all(&mut ix), vec!["c.max".to_string(), "work".to_string()]);
 }
+
+#[test]
+fn new_folders_keep_path_sort_right() {
+    let mut ix = Index::new();
+    let v = ix.add_volume("C:");
+    let mut recs = vec![];
+    for i in 0..200u64 {
+        let dir = i % 4 == 0;
+        let parent = if i < 4 { 5 } else { 100 + (i / 4) * 4 - 4 };
+        recs.push(rec(100 + i, parent, &format!("{}_{}", ["m", "b", "z", "a"][(i % 4) as usize], i), dir, i));
+    }
+    ix.bulk_load(v, &recs);
+    ix.finish();
+    let parsed = parse("", Filter::All, Options::default(), NOW, 540);
+    let check = |ix: &mut Index| {
+        let r = search(ix, &parsed, SortKey::Path, false, false).rows;
+        let names = search(ix, &parsed, SortKey::Name, false, false).rows;
+        let mut buf = vec![];
+        let mut e: Vec<(Vec<u8>, usize, u32)> = vec![];
+        for (i, &id) in names.iter().enumerate() {
+            ix.lower_path_into(ix.entries[id as usize].parent, &mut buf);
+            e.push((buf.clone(), i, id));
+        }
+        e.sort();
+        assert_eq!(r, e.into_iter().map(|x| x.2).collect::<Vec<_>>());
+    };
+    check(&mut ix);
+    // 경로표가 만들어진 뒤 새 폴더가 여기저기 생기고 그 안에 파일
+    for k in 0..30u64 {
+        let parent = if k % 3 == 0 { 5 } else { 100 + (k % 12) * 4 };
+        ix.upsert(v, &rec(5000 + k, parent, &format!("{}new{k}", ["c", "y", "a0"][(k % 3) as usize]), true, 0));
+        ix.upsert(v, &rec(6000 + k, 5000 + k, &format!("f{k}.png"), false, 1));
+        if k % 7 == 0 {
+            check(&mut ix);
+        }
+    }
+    assert!(ix.dirp.is_some(), "경로표를 버리지 않고 덧붙였어야 함");
+    check(&mut ix);
+}
