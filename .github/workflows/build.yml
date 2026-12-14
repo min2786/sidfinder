@@ -77,6 +77,16 @@ jobs:
           Start-Process "C:\Program Files\SID Finder\sidfinder.exe" -ArgumentList '--path "C:\work\render"'
           Start-Sleep 3
           Shot "8_explorer_folder_search"
+          # 부하 시험: 전체 목록(빈 검색)을 띄운 채 파일 수천 개를 만들고 이름 바꾸기 → 화면 멈춤이 기록되는지
+          $ws.SendKeys("^f"); Start-Sleep 1
+          $ws.SendKeys("^a{DEL}"); Start-Sleep 3
+          New-Item -ItemType Directory -Force C:\work\churn | Out-Null
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          1..3000 | ForEach-Object { [IO.File]::WriteAllBytes("C:\work\churn\frame_$($_.ToString('0000')).png", [byte[]]@(1,2,3)) }
+          1..1500 | ForEach-Object { Rename-Item "C:\work\churn\frame_$($_.ToString('0000')).png" "shot_$($_.ToString('0000')).png" }
+          "CHURN done in $($sw.ElapsedMilliseconds)ms"
+          Start-Sleep 8
+          Shot "9_churn"
           Get-ChildItem "$env:LOCALAPPDATA\SID Finder" | Format-Table Name,Length
           Get-Content "$env:LOCALAPPDATA\SID Finder\logs\*.log" -Encoding UTF8 -ErrorAction SilentlyContinue | ForEach-Object { "APPLOG $_" }
           Get-ChildItem "C:\Program Files\SID Finder" | Format-Table Name,Length

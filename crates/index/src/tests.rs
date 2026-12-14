@@ -309,3 +309,76 @@ fn fast_search_matches_naive() {
     ix.remove(v, dirs[4]);
     check(&mut ix);
 }
+
+#[test]
+fn batch_and_path_sort_match_simple() {
+    let mut seed = 777u64;
+    let mut rnd = |m: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % m
+    };
+    let mut make = || {
+        let mut ix = Index::new();
+        let v = ix.add_volume("C:");
+        let mut recs = vec![];
+        let mut dirs = vec![5u64];
+        for frn in 100..3000u64 {
+            let p = dirs[(frn as usize * 7919) % dirs.len()];
+            let dir = frn % 5 == 0;
+            recs.push(rec(frn, p, &format!("n{}_{}", (frn * 31) % 97, frn % 13), dir, frn % 50));
+            if dir {
+                dirs.push(frn);
+            }
+        }
+        ix.bulk_load(v, &recs);
+        ix.finish();
+        (ix, v, dirs)
+    };
+    let (mut a, v, dirs) = make();
+    let (mut b, _, _) = make();
+    // 같은 변경을 a 는 하나씩, b 는 묶어서
+    let mut ops = vec![];
+    for k in 0..400u64 {
+        let frn = 100 + rnd(3200);
+        match rnd(4) {
+            0 => ops.push((0, frn, dirs[rnd(dirs.len() as u64) as usize], format!("new{}", rnd(50)))),
+            1 => ops.push((1, frn, 0, String::new())),
+            // 폴더를 자기 아래로 옮기는 일은 실제 디스크에선 없으므로 파일만 옮김
+            _ if frn % 5 != 0 => ops.push((2, frn, dirs[rnd(dirs.len() as u64) as usize], format!("ren{}_{k}", rnd(30)))),
+            _ => ops.push((2, frn, 5, format!("dren{}_{k}", rnd(30)))),
+        }
+    }
+    b.begin_batch();
+    for (kind, frn, p, name) in &ops {
+        for ix in [&mut a, &mut b] {
+            match kind {
+                0 => {
+                    ix.upsert(v, &rec(*frn + 10_000, *p, name, false, 1));
+                }
+                1 => ix.remove(v, *frn),
+                _ => ix.rename(v, *frn, *p, name),
+            }
+        }
+    }
+    b.end_batch();
+    assert_eq!(a.by_name, b.by_name);
+    // 경로순: (부모 경로, 이름순) 과 같아야 함
+    let parsed = parse("", Filter::All, Options::default(), NOW, 540);
+    let r = search(&mut a, &parsed, SortKey::Path, false, false).rows;
+    let mut expect: Vec<(Vec<u8>, usize, u32)> = vec![];
+    let mut buf = vec![];
+    let names = search(&mut a, &parsed, SortKey::Name, false, false).rows;
+    for (i, &id) in names.iter().enumerate() {
+        a.lower_path_into(a.entries[id as usize].parent, &mut buf);
+        expect.push((buf.clone(), i, id));
+    }
+    expect.sort();
+    assert_eq!(r, expect.into_iter().map(|x| x.2).collect::<Vec<_>>());
+    // 크기순: 같은 크기면 이름순 유지
+    let r = search(&mut a, &parsed, SortKey::Size, false, false).rows;
+    let mut e2: Vec<(u64, usize, u32)> = names.iter().enumerate().map(|(i, &id)| (a.entries[id as usize].size, i, id)).collect();
+    e2.sort();
+    assert_eq!(r, e2.into_iter().map(|x| x.2).collect::<Vec<_>>());
+}

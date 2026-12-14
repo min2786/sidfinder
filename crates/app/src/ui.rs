@@ -12,7 +12,8 @@ use crate::thumbs::{Done, Request, Worker};
 use crate::update;
 use sidfinder_ntfs::{error, info};
 use sidfinder_index::query::{parse, Filter, Options};
-use sidfinder_index::search::{search, SortKey};
+use sidfinder_index::search::{needs_prepare, prepare, search_ro, Results, SortKey};
+use sidfinder_index::query::Query;
 use sidfinder_index::seq;
 use sidfinder_index::store::NONE;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -91,6 +92,7 @@ const TIMER_REFRESH: usize = 3;
 const TIMER_UPDATE: usize = 4;
 const TIMER_ZOOM: usize = 5;
 const TIMER_PERFTEST: usize = 6;
+const TIMER_RERUN: usize = 7;
 
 const PREVIEW_KEY: u64 = 1 << 63;
 const TBM_GETPOS: u32 = 0x0400;
@@ -104,8 +106,60 @@ enum Btn {
     Group,
 }
 
+/// 검색은 따로 도는 스레드에서 (화면은 멈추지 않음)
+struct SearchJob {
+    gen: u64,
+    q: Query,
+    sort: SortKey,
+    desc: bool,
+    group: bool,
+}
+struct SearchDone {
+    gen: u64,
+    r: Results,
+    /// 잠금을 기다린 시간 포함 전체
+    total_ms: u128,
+}
+
+fn search_thread(sh: Arc<Shared>, rx: std::sync::mpsc::Receiver<SearchJob>, hwnd: isize) {
+    while let Ok(mut job) = rx.recv() {
+        // 밀려 있으면 마지막 것만
+        while let Ok(j) = rx.try_recv() {
+            job = j;
+        }
+        let t = std::time::Instant::now();
+        let need = needs_prepare(&sh.ix.read().unwrap(), &job.q, job.sort);
+        if need {
+            let mut ix = sh.ix.write().unwrap();
+            let _p = crate::perf::held("폴더 경로 준비(쓰기 잠금)", 80);
+            prepare(&mut ix, &job.q, job.sort);
+        }
+        let r = {
+            let ix = sh.ix.read().unwrap();
+            search_ro(&ix, &job.q, job.sort, job.desc, job.group)
+        };
+        let total_ms = t.elapsed().as_millis();
+        if total_ms >= 300 {
+            sidfinder_ntfs::warn!("[느림] 검색 {}ms (뒤에서, 화면은 안 멈춤) · {}줄 · 검색만 {}ms", total_ms, r.rows.len(), r.micros / 1000);
+        }
+        let d = Box::new(SearchDone { gen: job.gen, r, total_ms });
+        unsafe {
+            if PostMessageW(HWND(hwnd as *mut _), WM_RESULTS, WPARAM(0), LPARAM(Box::into_raw(d) as isize)).is_err() {
+                // 창이 없어짐
+            }
+        }
+    }
+}
+
 struct App {
     sh: Arc<Shared>,
+    search_tx: Option<std::sync::mpsc::Sender<SearchJob>>,
+    search_gen: u64,
+    searching: bool,
+    pending_reset: bool,
+    rerun: bool,
+    rerun_timer: bool,
+    last_done: Option<std::time::Instant>,
     hwnd: HWND,
     edit: HWND,
     list: HWND,
@@ -244,8 +298,21 @@ pub fn run() {
         let sh = Arc::new(Shared::new());
         sh.hwnd.store(hwnd.0 as isize, Ordering::SeqCst);
         let worker = Worker::start(hwnd);
+        let (stx, srx) = std::sync::mpsc::channel::<SearchJob>();
+        {
+            let sh2 = sh.clone();
+            let h = hwnd.0 as isize;
+            std::thread::Builder::new().name("search".into()).spawn(move || search_thread(sh2, srx, h)).ok();
+        }
         let a = Box::new(App {
             sh: sh.clone(),
+            search_tx: Some(stx),
+            search_gen: 0,
+            searching: false,
+            pending_reset: false,
+            rerun: false,
+            rerun_timer: false,
+            last_done: None,
             hwnd,
             edit: HWND::default(),
             list: HWND::default(),
@@ -640,10 +707,10 @@ impl App {
     }
 
     /// 검색 다시 실행. reset=false 면 선택과 스크롤을 지킴 (실시간 갱신)
+    /// 검색 요청 (결과는 WM_RESULTS 로 옴)
     fn run_search(&mut self, reset: bool) {
         let text = self.query_text();
-        crate::perf::op(format!("검색 \"{}\"", text.chars().take(60).collect::<String>()));
-        let t_lock = std::time::Instant::now();
+        crate::perf::op(format!("검색 요청 \"{}\"", text.chars().take(60).collect::<String>()));
         let now = unsafe { GetSystemTimeAsFileTime() };
         let now = ((now.dwHighDateTime as u64) << 32) | now.dwLowDateTime as u64;
         let mut tz = TIME_ZONE_INFORMATION::default();
@@ -654,20 +721,46 @@ impl App {
         }
         self.query_err = q.error.clone();
         let sort = [SortKey::Name, SortKey::Path, SortKey::Size, SortKey::Date][self.st.sort as usize];
-        let keep_sel = if reset { None } else { self.selected_index().and_then(|i| self.rows.get(i).copied()) };
-        let top = send(self.list, LVM_GETTOPINDEX, 0, 0).max(0) as usize;
-        {
-            let mut ix = self.sh.ix.lock().unwrap();
-            let waited = t_lock.elapsed().as_millis();
-            if waited >= 30 {
-                crate::perf::op_add(&format!(" (색인 잠금 기다림 {waited}ms)"));
-            }
-            let r = search(&mut ix, &q, sort, self.st.desc, self.st.group);
-            crate::perf::op_add(&format!(" → {}줄, 검색 {}ms", r.rows.len(), r.micros / 1000));
-            self.rows = r.rows;
-            self.matched = r.matched;
-            self.micros = r.micros;
+        self.search_gen += 1;
+        self.pending_reset |= reset;
+        self.searching = true;
+        if let Some(tx) = &self.search_tx {
+            let _ = tx.send(SearchJob { gen: self.search_gen, q, sort, desc: self.st.desc, group: self.st.group });
         }
+    }
+
+    /// 색인이 바뀜 → 결과 다시 (검색 중이거나 방금 했으면 조금 뒤에 한 번만)
+    fn index_changed(&mut self) {
+        if self.searching || self.rerun_timer {
+            self.rerun = true;
+            return;
+        }
+        // 지난 검색 시간의 3배(최소 0.3초)는 쉬고 다시
+        let gap = ((self.micros / 1000) as u64 * 3).max(300);
+        let since = self.last_done.map(|t| t.elapsed().as_millis() as u64).unwrap_or(u64::MAX);
+        if since >= gap {
+            self.run_search(false);
+        } else {
+            self.rerun_timer = true;
+            unsafe {
+                let _ = SetTimer(self.hwnd, TIMER_RERUN, (gap - since) as u32, None);
+            }
+        }
+    }
+
+    /// 뒤에서 끝난 검색 결과를 화면에
+    fn on_results(&mut self, d: Box<SearchDone>) {
+        if d.gen != self.search_gen {
+            return; // 그 뒤에 새 검색을 요청함
+        }
+        self.searching = false;
+        self.last_done = Some(std::time::Instant::now());
+        let reset = std::mem::take(&mut self.pending_reset);
+        crate::perf::op(format!("검색 결과 표시 {}줄 (검색 {}ms)", d.r.rows.len(), d.total_ms));
+        let keep_sel = if reset { None } else { self.selected_index().and_then(|i| self.rows.get(i).copied()) };
+        self.rows = d.r.rows;
+        self.matched = d.r.matched;
+        self.micros = d.r.micros;
         send(self.list, LVM_SETITEMCOUNT, self.rows.len(), if reset { 0 } else { (LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL) as isize });
         unsafe {
             let _ = InvalidateRect(self.list, None, false);
@@ -681,13 +774,16 @@ impl App {
             }
             self.update_preview_for_selection();
         } else if let Some(id) = keep_sel {
+            // 선택했던 항목을 다시 찾기
             if let Some(pos) = self.rows.iter().position(|&x| x == id) {
                 let mut it = LVITEMW { stateMask: LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0), state: LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0), ..Default::default() };
                 send(self.list, LVM_SETITEMSTATE, pos, &mut it as *mut _ as isize);
             }
-            let _ = top;
         }
         self.update_status();
+        if std::mem::take(&mut self.rerun) {
+            self.index_changed();
+        }
     }
 
     fn update_status(&self) {
@@ -714,7 +810,7 @@ impl App {
     // ───────── 목록 내용 ─────────
 
     fn row_text(&self, id: u32, col: i32) -> String {
-        let ix = self.sh.ix.lock().unwrap();
+        let ix = self.sh.ix.read().unwrap();
         if id as usize >= ix.entries.len() {
             return String::new();
         }
@@ -849,7 +945,7 @@ impl App {
         }
         if !self.pending.contains(&key) {
             let (path, badge, warn) = {
-                let ix = self.sh.ix.lock().unwrap();
+                let ix = self.sh.ix.read().unwrap();
                 let e = ix.entries[id as usize];
                 if self.st.group && e.seq != NONE && (e.seq as usize) < ix.seqs.len() {
                     let s = &ix.seqs[e.seq as usize];
@@ -904,7 +1000,7 @@ impl App {
     fn update_preview_for_selection(&mut self) {
         let sel = self.selected_index().and_then(|i| self.rows.get(i).copied());
         let sid = sel.and_then(|id| {
-            let ix = self.sh.ix.lock().unwrap();
+            let ix = self.sh.ix.read().unwrap();
             let e = ix.entries[id as usize];
             if self.st.group && e.seq != NONE && (e.seq as usize) < ix.seqs.len() {
                 Some(e.seq)
@@ -917,7 +1013,7 @@ impl App {
         if let Some(s) = sid {
             if s != self.pv_sid {
                 self.pv_sid = s;
-                let ix = self.sh.ix.lock().unwrap();
+                let ix = self.sh.ix.read().unwrap();
                 self.pv_frames = seq::members(&ix, s);
                 drop(ix);
                 self.pv_pos = 0;
@@ -947,7 +1043,7 @@ impl App {
     fn request_preview(&mut self) {
         crate::perf::op("미리보기");
         let Some(&(_, id)) = self.pv_frames.get(self.pv_pos) else { return };
-        let path = self.sh.ix.lock().unwrap().path(id);
+        let path = self.sh.ix.read().unwrap().path(id);
         let r = self.preview_img_rect();
         let size = (r.right - r.left).max(64);
         self.worker.request(Request { gen: *self.worker.gen.lock().unwrap(), key: PREVIEW_KEY | id as u64, path, size, badge: None, warn: None });
@@ -1009,7 +1105,7 @@ impl App {
             if self.pv_sid == NONE {
                 return;
             }
-            let ix = self.sh.ix.lock().unwrap();
+            let ix = self.sh.ix.read().unwrap();
             if self.pv_sid as usize >= ix.seqs.len() {
                 return;
             }
@@ -1049,7 +1145,7 @@ impl App {
     // ───────── 동작 ─────────
 
     fn open_target(&self, id: u32) -> (String, bool) {
-        let ix = self.sh.ix.lock().unwrap();
+        let ix = self.sh.ix.read().unwrap();
         let e = ix.entries[id as usize];
         if self.st.group && e.seq != NONE && (e.seq as usize) < ix.seqs.len() {
             (ix.path(ix.seqs[e.seq as usize].rep), true)
@@ -1077,7 +1173,7 @@ impl App {
     }
 
     fn copy_selected(&self, name_only: bool) {
-        let ix = self.sh.ix.lock().unwrap();
+        let ix = self.sh.ix.read().unwrap();
         let mut out = vec![];
         for id in self.selected_ids() {
             let e = ix.entries[id as usize];
@@ -1129,7 +1225,7 @@ impl App {
     }
 
     fn show_info(&self) {
-        let ix = self.sh.ix.lock().unwrap();
+        let ix = self.sh.ix.read().unwrap();
         let mode = match self.sh.mode.load(Ordering::SeqCst) {
             0 => "SID Finder 서비스 (NTFS 직접 읽기 · 실시간)",
             1 => "관리자 권한으로 직접 읽기 (실시간)",
@@ -1410,7 +1506,7 @@ impl App {
             return;
         }
         let is_seq = {
-            let ix = self.sh.ix.lock().unwrap();
+            let ix = self.sh.ix.read().unwrap();
             let e = ix.entries[ids[0] as usize];
             self.st.group && e.seq != NONE
         };
@@ -1762,6 +1858,12 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     }
                     TIMER_REFRESH => {
                         let _ = KillTimer(hwnd, TIMER_REFRESH);
+                        a.index_changed();
+                    }
+                    TIMER_RERUN => {
+                        let _ = KillTimer(hwnd, TIMER_RERUN);
+                        a.rerun_timer = false;
+                        a.rerun = false;
                         a.run_search(false);
                     }
                     TIMER_UPDATE => {
@@ -1835,7 +1937,12 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             WM_INDEX => {
                 a.sh.pending_refresh.store(false, Ordering::SeqCst);
-                a.run_search(false);
+                a.index_changed();
+                LRESULT(0)
+            }
+            WM_RESULTS => {
+                let d = Box::from_raw(lp.0 as *mut SearchDone);
+                a.on_results(d);
                 LRESULT(0)
             }
             WM_STATUS => {

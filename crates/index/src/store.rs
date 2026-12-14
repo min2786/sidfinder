@@ -71,8 +71,8 @@ pub struct Index {
     /// 살아 있는 항목의 이름순 (소문자 이름, 그다음 번호)
     pub by_name: Vec<u32>,
     pub seqs: Vec<crate::seq::SeqInfo>,
-    /// 경로순 순위 (필요할 때 계산)
-    pub(crate) path_rank: Option<Vec<u32>>,
+    /// 실시간 변경을 한꺼번에 반영하는 중 (이름순 목록을 끝에 한 번만 고침)
+    pub(crate) batch: Option<Batch>,
     /// 폴더 전체 경로 (경로 검색할 때 한 번 만들어 재사용)
     pub(crate) dirp: Option<DirPaths>,
     pub(crate) seq_dirty: bool,
@@ -224,7 +224,6 @@ impl Index {
             v.sort_unstable_by(|a, b| key(a).cmp(key(b)).then(a.cmp(b)));
         }
         self.by_name = v;
-        self.path_rank = None;
         self.dirp = None;
     }
 
@@ -237,11 +236,20 @@ impl Index {
     }
 
     fn order_insert(&mut self, id: u32) {
+        if let Some(b) = &mut self.batch {
+            b.add.push(id);
+            return;
+        }
         let p = self.order_pos(id);
         self.by_name.insert(p, id);
     }
 
     fn order_remove(&mut self, id: u32) {
+        if let Some(b) = &mut self.batch {
+            b.add.retain(|&x| x != id);
+            b.del.insert(id);
+            return;
+        }
         let p = self.order_pos(id);
         if self.by_name.get(p) == Some(&id) {
             self.by_name.remove(p);
@@ -280,6 +288,9 @@ impl Index {
         }
         self.entries.push(Entry { parent: if p == NONE { root } else { p }, name_off: off, name_len: len, flags, vol, frn: r.frn as u32, size: if r.dir { 0 } else { r.size }, mtime: r.mtime, seq: NONE, _pad: 0 });
         Self::map_set(&mut self.vols[vol as usize].frn_map, r.frn, id);
+        if r.dir {
+            self.dirp = None; // 새 폴더 → 폴더 경로·순위 다시
+        }
         self.order_insert(id);
         self.alive_count += 1;
         self.touched(id);
@@ -322,7 +333,6 @@ impl Index {
         self.entries[id as usize].parent = newp;
         self.order_insert(id);
         self.touched(id);
-        self.path_rank = None;
         if self.entries[id as usize].is_dir() {
             self.dirp = None; // 폴더 이름·위치가 바뀌면 아래 경로가 모두 바뀜
         }
@@ -352,12 +362,59 @@ impl Index {
     }
 
     /// 변경이 쌓였으면 시퀀스를 다시 계산 (화면 쪽에서 몇 초마다 호출)
+    pub fn seq_dirty(&self) -> bool {
+        self.seq_dirty
+    }
+
     pub fn refresh_if_dirty(&mut self) -> bool {
         if self.seq_dirty {
             crate::seq::rebuild(self);
             return true;
         }
         false
+    }
+
+    /// 실시간 변경 여러 개를 반영하기 전에 부름 (가운데 끼워 넣기를 매번 하지 않음)
+    pub fn begin_batch(&mut self) {
+        if self.batch.is_none() {
+            self.batch = Some(Batch::default());
+        }
+    }
+
+    /// 모아 둔 넣기·빼기를 이름순 목록에 한 번에 반영 (병합)
+    pub fn end_batch(&mut self) {
+        let Some(mut b) = self.batch.take() else { return };
+        if b.add.is_empty() && b.del.is_empty() {
+            return;
+        }
+        if !b.del.is_empty() {
+            self.by_name.retain(|x| !b.del.contains(x));
+        }
+        if b.add.is_empty() {
+            return;
+        }
+        fn key(ix: &Index, i: u32) -> &[u8] {
+            let e = &ix.entries[i as usize];
+            &ix.lower[e.name_off as usize..e.name_off as usize + e.name_len as usize]
+        }
+        b.add.sort_unstable_by(|&a, &c| key(self, a).cmp(key(self, c)).then(a.cmp(&c)));
+        b.add.dedup();
+        let old = std::mem::take(&mut self.by_name);
+        let mut out = Vec::with_capacity(old.len() + b.add.len());
+        let (mut i, mut j) = (0, 0);
+        while i < old.len() && j < b.add.len() {
+            let (x, y) = (old[i], b.add[j]);
+            if (key(self, x), x) <= (key(self, y), y) {
+                out.push(x);
+                i += 1;
+            } else {
+                out.push(y);
+                j += 1;
+            }
+        }
+        out.extend_from_slice(&old[i..]);
+        out.extend_from_slice(&b.add[j..]);
+        self.by_name = out;
     }
 
     // ───────── 경로 ─────────
@@ -374,7 +431,8 @@ impl Index {
         let mut stack: Vec<u32> = Vec::new();
         for id in 0..n {
             let e = &self.entries[id];
-            if !e.is_dir() || !e.alive() || slot[id] != NONE {
+            // 지워진 폴더도 포함 (아래 파일이 아직 남아 있을 수 있음)
+            if !e.is_dir() || slot[id] != NONE {
                 continue;
             }
             stack.clear();
@@ -397,7 +455,20 @@ impl Index {
                 span.push((start as u32, (buf.len() - start) as u32));
             }
         }
-        self.dirp = Some(DirPaths { case, slot, span, buf });
+        // 경로순 정렬용: 폴더 경로 순위
+        let mut order: Vec<u32> = (0..span.len() as u32).collect();
+        {
+            let p = |s: u32| {
+                let (a, l) = span[s as usize];
+                &buf[a as usize..(a + l) as usize]
+            };
+            order.sort_unstable_by(|&a, &b| p(a).cmp(p(b)).then(a.cmp(&b)));
+        }
+        let mut rank = vec![0u32; span.len()];
+        for (r, &s) in order.iter().enumerate() {
+            rank[s as usize] = r as u32;
+        }
+        self.dirp = Some(DirPaths { case, slot, span, buf, rank });
     }
 
     pub fn path_into(&self, id: u32, out: &mut String) {
@@ -456,34 +527,6 @@ impl Index {
         }
     }
 
-    pub fn path_ranks(&mut self) -> &Vec<u32> {
-        if self.path_rank.is_none() {
-            let mut ids: Vec<u32> = self.by_name.clone();
-            let paths: Vec<Vec<u8>> = {
-                let mut buf = Vec::new();
-                ids.iter()
-                    .map(|&i| {
-                        let p = self.entries[i as usize].parent;
-                        if p == NONE {
-                            Vec::new()
-                        } else {
-                            self.lower_path_into(p, &mut buf);
-                            buf.clone()
-                        }
-                    })
-                    .collect()
-            };
-            let mut idx: Vec<usize> = (0..ids.len()).collect();
-            idx.sort_by(|&a, &b| paths[a].cmp(&paths[b]).then(a.cmp(&b)));
-            let mut rank = vec![u32::MAX; self.entries.len()];
-            for (r, &i) in idx.iter().enumerate() {
-                rank[ids[i] as usize] = r as u32;
-            }
-            ids.clear();
-            self.path_rank = Some(rank);
-        }
-        self.path_rank.as_ref().unwrap()
-    }
 
     pub fn memory_bytes(&self) -> usize {
         self.entries.capacity() * std::mem::size_of::<Entry>()
@@ -502,6 +545,14 @@ pub(crate) struct DirPaths {
     pub slot: Vec<u32>,
     pub span: Vec<(u32, u32)>,
     pub buf: Vec<u8>,
+    /// 폴더 칸 → 경로순 순위
+    pub rank: Vec<u32>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Batch {
+    pub add: Vec<u32>,
+    pub del: std::collections::HashSet<u32>,
 }
 
 impl DirPaths {

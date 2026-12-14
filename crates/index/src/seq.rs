@@ -59,11 +59,18 @@ pub fn is_frame_candidate(lower: &[u8]) -> bool {
     split_frame(lower).is_some()
 }
 
+/// 시퀀스 계산 결과 (읽기 잠금으로 계산 → 쓰기 잠금으로 짧게 반영)
+pub struct Plan {
+    seqs: Vec<SeqInfo>,
+    assign: Vec<(u32, u32)>,
+}
+
 pub fn rebuild(ix: &mut Index) {
-    for e in ix.entries.iter_mut() {
-        e.seq = NONE;
-    }
-    ix.seqs.clear();
+    let p = compute(ix);
+    apply(ix, p);
+}
+
+pub fn compute(ix: &Index) -> Plan {
     let mut groups: HashMap<(u32, &[u8], &[u8], u8), Vec<(u32, u32)>> = HashMap::new();
     for (id, e) in ix.entries.iter().enumerate() {
         if !e.alive() || e.is_dir() {
@@ -107,11 +114,20 @@ pub fn rebuild(ix: &mut Index) {
             max_mtime: mt,
         });
     }
-    // 같은 번호가 두 번 있으면(대소문자만 다른 이름) 하나만 묶음에 들어감
-    for (id, sid) in assign {
-        ix.entries[id as usize].seq = sid;
+    Plan { seqs, assign }
+}
+
+pub fn apply(ix: &mut Index, p: Plan) {
+    for e in ix.entries.iter_mut() {
+        e.seq = NONE;
     }
-    ix.seqs = seqs;
+    // 같은 번호가 두 번 있으면(대소문자만 다른 이름) 하나만 묶음에 들어감
+    for (id, sid) in p.assign {
+        if let Some(e) = ix.entries.get_mut(id as usize) {
+            e.seq = sid;
+        }
+    }
+    ix.seqs = p.seqs;
     ix.seq_dirty = false;
 }
 

@@ -122,6 +122,35 @@ mod win {
             times.sort_by(|a, b| a.partial_cmp(b).unwrap());
             println!("RACE sid q=[{q}] count={n} ms={:.1} first={:.1}", times[2], first);
         }
+        // 빈 검색(전체) 정렬별
+        for (name, sort) in [("이름", sidfinder_index::SortKey::Name), ("경로", sidfinder_index::SortKey::Path), ("크기", sidfinder_index::SortKey::Size), ("날짜", sidfinder_index::SortKey::Date)] {
+            let qq = sidfinder_index::query::parse("", sidfinder_index::Filter::All, Default::default(), 0, 540);
+            let t = std::time::Instant::now();
+            let r = sidfinder_index::search::search(&mut ix, &qq, sort, false, true);
+            let first = t.elapsed().as_millis();
+            let t = std::time::Instant::now();
+            let _ = sidfinder_index::search::search(&mut ix, &qq, sort, false, true);
+            println!("RACE sid 전체 {name}순 {}줄 처음 {}ms / 다시 {}ms", r.rows.len(), first, t.elapsed().as_millis());
+        }
+        // 실시간 변경 300개: 하나씩 vs 묶어서
+        let base = ix.vols[vol as usize].frn_map.len() as u64;
+        let mk = |i: u64| sidfinder_index::store::RawRecord { frn: base + i, parent_frn: 5, name: format!("race_{i}.tmp"), dir: false, hidden: false, system: false, size: 1, mtime: 0 };
+        let t = std::time::Instant::now();
+        for i in 0..300 {
+            ix.upsert(vol, &mk(i));
+        }
+        let one = t.elapsed().as_millis();
+        let t = std::time::Instant::now();
+        ix.begin_batch();
+        for i in 300..600 {
+            ix.upsert(vol, &mk(i));
+        }
+        ix.end_batch();
+        println!("RACE sid 변경 300개: 하나씩 {}ms / 묶어서 {}ms", one, t.elapsed().as_millis());
+        let t = std::time::Instant::now();
+        let plan = sidfinder_index::seq::compute(&ix);
+        println!("RACE sid 시퀀스 계산 {}ms", t.elapsed().as_millis());
+        sidfinder_index::seq::apply(&mut ix, plan);
     }
 
     define_windows_service!(ffi_service_main, service_main);

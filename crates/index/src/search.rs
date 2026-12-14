@@ -172,17 +172,32 @@ fn fill_bits(n: usize, f: &(dyn Fn(u32, &mut Vec<u8>) -> bool + Sync)) -> Vec<u6
     bits
 }
 
-pub fn search(ix: &mut Index, q: &Query, sort: SortKey, desc: bool, group: bool) -> Results {
-    let t0 = std::time::Instant::now();
-    if sort == SortKey::Path {
-        ix.path_ranks();
-    }
-    let need_path = q.needs_path();
-    if need_path {
+/// 검색 전에 필요한 준비(폴더 경로·순위 캐시)가 이미 돼 있는지 — 안 됐으면 쓰기 잠금으로 prepare
+pub fn needs_prepare(ix: &Index, q: &Query, sort: SortKey) -> bool {
+    let need = q.needs_path() || sort == SortKey::Path;
+    need && !matches!(&ix.dirp, Some(d) if d.case == q.case)
+}
+
+pub fn prepare(ix: &mut Index, q: &Query, sort: SortKey) {
+    if q.needs_path() || sort == SortKey::Path {
         ix.build_dir_paths(q.case);
     }
-    let ix: &Index = ix;
-    let dirp = if need_path { ix.dirp.as_ref() } else { None };
+}
+
+/// 준비 + 검색 (시험·측정용)
+pub fn search(ix: &mut Index, q: &Query, sort: SortKey, desc: bool, group: bool) -> Results {
+    let t0 = std::time::Instant::now();
+    prepare(ix, q, sort);
+    let mut r = search_ro(ix, q, sort, desc, group);
+    r.micros = t0.elapsed().as_micros();
+    r
+}
+
+/// 읽기만 하는 검색 (여러 스레드가 동시에 읽어도 됨). prepare 가 먼저 돼 있어야 경로 검색·경로순이 빠름
+pub fn search_ro(ix: &Index, q: &Query, sort: SortKey, desc: bool, group: bool) -> Results {
+    let t0 = std::time::Instant::now();
+    let need_path = q.needs_path();
+    let dirp = if need_path { ix.dirp.as_ref().filter(|d| d.case == q.case) } else { None };
     // 경로 부분일치: 폴더마다 한 번만 확인
     let dir_hits = q
         .terms
@@ -206,21 +221,38 @@ pub fn search(ix: &mut Index, q: &Query, sort: SortKey, desc: bool, group: bool)
     match sort {
         SortKey::Name => {}
         SortKey::Path => {
-            let r = ix.path_rank.as_ref().unwrap();
-            rows.sort_by_key(|&i| r.get(i as usize).copied().unwrap_or(u32::MAX));
+            // 이름순인 결과를 폴더 경로 순위로 안정 정렬 → (폴더 경로, 이름) 순
+            let d = ix.dirp.as_ref();
+            let rank = |id: u32| -> u32 {
+                let p = ix.entries[id as usize].parent;
+                d.and_then(|d| d.of(p).map(|s| d.rank[s as usize])).unwrap_or(u32::MAX)
+            };
+            let mut k: Vec<(u32, u32)> = rows.iter().enumerate().map(|(i, &id)| (rank(id), i as u32)).collect();
+            k.sort_unstable();
+            rows = k.into_iter().map(|(_, i)| rows[i as usize]).collect();
         }
-        SortKey::Size => {
-            // 묶기가 켜져 있으면 시퀀스는 묶음 전체 크기로
-            rows.sort_by_key(|&i| {
-                let e = &ix.entries[i as usize];
-                if group && e.seq != NONE {
-                    ix.seqs[e.seq as usize].total_size
-                } else {
-                    e.size
-                }
-            })
+        SortKey::Size | SortKey::Date => {
+            // 정렬 값을 먼저 뽑아 두고 정렬 (항목을 이리저리 읽지 않게). 같으면 이름순 유지
+            let size = sort == SortKey::Size;
+            let mut k: Vec<(u64, u32)> = rows
+                .iter()
+                .enumerate()
+                .map(|(i, &id)| {
+                    let e = &ix.entries[id as usize];
+                    // 묶기가 켜져 있으면 시퀀스는 묶음 전체 크기로
+                    let v = if !size {
+                        e.mtime
+                    } else if group && e.seq != NONE {
+                        ix.seqs[e.seq as usize].total_size
+                    } else {
+                        e.size
+                    };
+                    (v, i as u32)
+                })
+                .collect();
+            k.sort_unstable();
+            rows = k.into_iter().map(|(_, i)| rows[i as usize]).collect();
         }
-        SortKey::Date => rows.sort_by_key(|&i| ix.entries[i as usize].mtime),
     }
     if desc {
         rows.reverse();

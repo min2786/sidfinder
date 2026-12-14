@@ -60,8 +60,18 @@ impl Index {
         self.garbage = 0;
     }
 
+    /// 버려진 이름이 많아 정리할 때가 됐는지
+    pub fn needs_compact(&self) -> bool {
+        self.garbage >= self.names.len() / 4 && self.garbage > 0
+    }
+
     pub fn save(&mut self, w: &mut impl Write) -> io::Result<()> {
         self.compact();
+        self.save_ro(w)
+    }
+
+    /// 정리 없이 저장 (읽기만 함 → 다른 스레드가 동시에 읽어도 됨)
+    pub fn save_ro(&self, w: &mut impl Write) -> io::Result<()> {
         w.write_all(MAGIC)?;
         w64(w, std::mem::size_of::<Entry>() as u64)?;
         w64(w, self.vols.len() as u64)?;

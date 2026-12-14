@@ -23,27 +23,41 @@ fn db_path() -> PathBuf {
     data_dir().join("index.db")
 }
 
+/// 쓰기 잠금을 "양보하며" 잡기: 기다리는 동안 줄을 서지 않아 화면(읽기)이 막히지 않음
+pub fn write_ix(shared: &Shared) -> std::sync::RwLockWriteGuard<'_, sidfinder_index::Index> {
+    loop {
+        match shared.ix.try_write() {
+            Ok(g) => return g,
+            Err(std::sync::TryLockError::Poisoned(p)) => return p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(2)),
+        }
+    }
+}
+
 pub fn save(shared: &Shared) {
-    // 잠금은 메모리에 옮겨 담는 동안만 쥐고, 디스크에 쓰는 건 잠금 없이 (전에는 1초 넘게 화면이 멈췄음)
-    let (buf, count) = {
-        let _p = crate::perf::held("색인 저장 준비(잠금 쥔 채)", 80);
-        let mut ix = shared.ix.lock().unwrap();
+    // 이름 저장소 정리가 필요할 때만 잠깐 쓰기 잠금
+    if shared.ix.read().unwrap().needs_compact() {
+        let mut ix = write_ix(shared);
+        let _p = crate::perf::held("이름 저장소 정리(쓰기 잠금)", 80);
+        ix.compact();
+    }
+    // 저장은 읽기 잠금으로 → 화면·검색은 그대로 돌아감 (실시간 반영만 잠깐 기다림)
+    let t = Instant::now();
+    let tmp = db_path().with_extension("tmp");
+    let (ok, count) = {
+        let ix = shared.ix.read().unwrap();
         if ix.vols.is_empty() {
             return;
         }
-        let mut buf: Vec<u8> = Vec::with_capacity(ix.memory_bytes() + (1 << 20));
-        if ix.save(&mut buf).is_err() {
-            error!("색인 저장 실패 (메모리)");
-            return;
-        }
         shared.dirty.store(false, Ordering::SeqCst);
-        (buf, ix.alive_count)
+        let ok = File::create(&tmp).map(|f| {
+            let mut w = std::io::BufWriter::with_capacity(4 << 20, f);
+            ix.save_ro(&mut w).is_ok() && w.flush().is_ok()
+        });
+        (matches!(ok, Ok(true)), ix.alive_count)
     };
-    let t = Instant::now();
-    let tmp = db_path().with_extension("tmp");
-    let ok = std::fs::write(&tmp, &buf).is_ok() && std::fs::rename(&tmp, db_path()).is_ok();
-    if ok {
-        info!("색인 저장: {}개, {}MB, 쓰기 {}ms", count, buf.len() >> 20, t.elapsed().as_millis());
+    if ok && std::fs::rename(&tmp, db_path()).is_ok() {
+        info!("색인 저장: {}개, {}ms", count, t.elapsed().as_millis());
     } else {
         error!("색인 저장 실패");
         shared.dirty.store(true, Ordering::SeqCst);
@@ -237,7 +251,7 @@ fn run(shared: Arc<Shared>) {
         if let Ok(ix) = Index::load(&mut BufReader::with_capacity(4 << 20, f)) {
             let n = ix.alive_count;
             info!("저장된 색인 불러옴: {}개, {} ms", n, t.elapsed().as_millis());
-            *shared.ix.lock().unwrap() = ix;
+            *write_ix(&shared) = ix;
             post_index_changed(&shared);
             set_status(&shared, format!("저장된 색인 {}개 불러옴 ({} ms) · 변경 확인 중…", n, t.elapsed().as_millis()));
         }
@@ -258,7 +272,7 @@ fn run(shared: Arc<Shared>) {
 
     // 3) 드라이브마다 저장된 상태로 따라잡을 수 있는지
     let can_catch_up = {
-        let ix = shared.ix.lock().unwrap();
+        let ix = shared.ix.read().unwrap();
         !ix.vols.is_empty()
             && ix.vols.len() == drives.len()
             && drives.iter().all(|(l, s)| ix.vols.iter().any(|v| v.label == format!("{l}:") && v.serial == *s && v.journal_id != 0))
@@ -271,7 +285,7 @@ fn run(shared: Arc<Shared>) {
 
     // 4) 드라이브마다 변경 지켜보기
     let vols: Vec<(u16, char)> = {
-        let ix = shared.ix.lock().unwrap();
+        let ix = shared.ix.read().unwrap();
         ix.vols.iter().enumerate().filter_map(|(i, v)| v.label.chars().next().map(|c| (i as u16, c))).collect()
     };
     for (vol, letter) in vols {
@@ -283,11 +297,27 @@ fn run(shared: Arc<Shared>) {
 
     // 5) 주기적으로 저장 + 시퀀스 다시 계산
     let mut last_save = Instant::now();
+    let mut next_seq = Instant::now();
     loop {
         std::thread::sleep(Duration::from_secs(2));
-        let changed = {
-            let _p = crate::perf::held("시퀀스 다시 계산(잠금 쥔 채)", 80);
-            shared.ix.lock().unwrap().refresh_if_dirty()
+        // 시퀀스 다시 계산: 읽기 잠금으로 계산(화면 안 막음) → 쓰기 잠금으로 짧게 반영.
+        // 오래 걸리면 그만큼 덜 자주 (계산 시간의 20배는 쉼)
+        let changed = if Instant::now() >= next_seq && shared.ix.read().unwrap().seq_dirty() {
+            let t = Instant::now();
+            let plan = sidfinder_index::seq::compute(&shared.ix.read().unwrap());
+            let cost = t.elapsed();
+            {
+                let mut ix = write_ix(&shared);
+                let _p = crate::perf::held("시퀀스 반영(쓰기 잠금)", 80);
+                sidfinder_index::seq::apply(&mut ix, plan);
+            }
+            if cost.as_millis() >= 100 {
+                info!("시퀀스 계산 {}ms (뒤에서)", cost.as_millis());
+            }
+            next_seq = Instant::now() + (cost * 20).max(Duration::from_secs(2));
+            true
+        } else {
+            false
         };
         if changed {
             post_index_changed(&shared);
@@ -323,7 +353,7 @@ fn full_load(shared: &Arc<Shared>, mode: Mode, drives: &[(char, u64)]) {
         total += m.recs.len();
     }
     ix.finish();
-    *shared.ix.lock().unwrap() = ix;
+    *write_ix(&shared) = ix;
     shared.dirty.store(true, Ordering::SeqCst);
     post_index_changed(shared);
     set_status(shared, format!("색인 완료: {}개, {:.1}초", total, t.elapsed().as_secs_f32()));
@@ -336,7 +366,7 @@ fn watch(shared: Arc<Shared>, mode: Mode, vol: u16, letter: char) {
     let mut fails = 0u64;
     loop {
         let (journal, start) = {
-            let ix = shared.ix.lock().unwrap();
+            let ix = shared.ix.read().unwrap();
             let v = &ix.vols[vol as usize];
             (v.journal_id, v.next_usn)
         };
@@ -352,8 +382,10 @@ fn watch(shared: Arc<Shared>, mode: Mode, vol: u16, letter: char) {
                     continue;
                 }
                 {
-                    let _p = crate::perf::held("실시간 변경 반영(잠금 쥔 채)", 80);
-                    let mut ix = shared.ix.lock().unwrap();
+                    let mut ix = write_ix(&shared);
+                    let _p = crate::perf::held("실시간 변경 반영(쓰기 잠금)", 80);
+                    // 여러 개를 모아서 이름순 목록을 한 번에 고침
+                    ix.begin_batch();
                     for c in &ch {
                         match c {
                             Change::Up(r) => {
@@ -362,6 +394,7 @@ fn watch(shared: Arc<Shared>, mode: Mode, vol: u16, letter: char) {
                             Change::Del(frn) => ix.remove(vol, *frn),
                         }
                     }
+                    ix.end_batch();
                     ix.vols[vol as usize].next_usn = next;
                 }
                 if !ch.is_empty() {
@@ -384,7 +417,7 @@ fn watch(shared: Arc<Shared>, mode: Mode, vol: u16, letter: char) {
                     _ => direct_mft(letter),
                 };
                 if let Some(m) = m {
-                    let mut ix = shared.ix.lock().unwrap();
+                    let mut ix = write_ix(&shared);
                     // 이 볼륨 항목을 모두 지우고 다시 넣기
                     for e in ix.entries.iter_mut() {
                         if e.vol == vol && e.flags & sidfinder_index::store::F_ROOT == 0 {
@@ -425,7 +458,7 @@ fn folders_once(shared: &Arc<Shared>) {
     let n = recs.len();
     ix.bulk_load(vol, &recs);
     ix.finish();
-    *shared.ix.lock().unwrap() = ix;
+    *write_ix(&shared) = ix;
     post_index_changed(shared);
     warn!("서비스가 꺼져 있어 사용자 폴더만 색인: {}개", n);
     set_status(shared, format!("사용자 폴더 {}개 ({:.1}초) · 서비스가 켜지면 전체 드라이브로 바뀝니다", n, t.elapsed().as_secs_f32()));

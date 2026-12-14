@@ -110,11 +110,6 @@ pub fn op(s: impl Into<String>) {
         *o = s.into();
     }
 }
-pub fn op_add(s: &str) {
-    if let Ok(mut o) = OP.lock() {
-        o.push_str(s);
-    }
-}
 
 /// 다른 스레드에서: 이 블록이 오래 걸리면 기록 (예: 색인 잠금을 쥔 채 작업)
 pub struct Held {
