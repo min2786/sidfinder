@@ -9,6 +9,13 @@ pub const F_DELETED: u16 = 2;
 pub const F_HIDDEN: u16 = 4;
 pub const F_SYSTEM: u16 = 8;
 pub const F_ROOT: u16 = 16;
+/// 윈도우 내부 시스템 영역($Extend\$Deleted 등) — 보이지 않음. 아래 항목을 가려내려고 번호는 남겨 둠
+pub const F_SYSMETA: u16 = 32;
+
+/// NTFS 시스템 파일 번호 0~15 (뿌리 5 는 빼고)
+fn is_metafile(frn: u64) -> bool {
+    frn < 16 && frn != ROOT_FRN
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -174,9 +181,51 @@ impl Index {
             k += 1;
             let p = map.get(r.parent_frn as usize).copied().unwrap_or(NONE);
             self.entries[id].parent = if p == NONE { root } else { p };
+            // 부모가 시스템 파일이거나 색인에 없음(시스템 영역 안쪽) → 표시
+            if is_metafile(r.parent_frn) || (p == NONE && r.parent_frn != ROOT_FRN) {
+                self.entries[id].flags |= F_SYSMETA;
+            }
+        }
+        // 시스템 영역 아래는 모두 시스템 영역 (예: $Extend\$Deleted\지워진 파일들)
+        let n = self.entries.len();
+        let mut state = vec![0u8; n - start]; // 0 모름, 1 보통, 2 시스템
+        let mut chain: Vec<usize> = Vec::new();
+        for i in start..n {
+            chain.clear();
+            let mut cur = i;
+            let verdict = loop {
+                if cur < start {
+                    break if self.entries[cur].flags & F_SYSMETA != 0 { 2 } else { 1 };
+                }
+                if state[cur - start] != 0 {
+                    break state[cur - start];
+                }
+                if self.entries[cur].flags & F_SYSMETA != 0 {
+                    break 2;
+                }
+                chain.push(cur);
+                let p = self.entries[cur].parent;
+                if p == NONE || p == root || chain.len() > 512 {
+                    break 1;
+                }
+                cur = p as usize;
+            };
+            for &c in &chain {
+                state[c - start] = verdict;
+            }
+            if verdict == 2 {
+                state[i - start] = 2;
+            }
+        }
+        let mut hidden = 0;
+        for i in start..n {
+            if state[i - start] == 2 || self.entries[i].flags & F_SYSMETA != 0 {
+                self.entries[i].flags |= F_SYSMETA | F_DELETED;
+                hidden += 1;
+            }
         }
         // 부모가 없는(지워진 폴더 밑) 항목, 순환은 뿌리로
-        self.alive_count += recs.iter().filter(|r| r.frn != ROOT_FRN).count();
+        self.alive_count += recs.iter().filter(|r| r.frn != ROOT_FRN).count() - hidden;
     }
 
     /// 대량 적재 뒤: 이름순 정렬, 시퀀스 계산
@@ -280,7 +329,7 @@ impl Index {
     /// 새 항목 (이미 있으면 이름·부모·속성 갱신)
     pub fn upsert(&mut self, vol: u16, r: &RawRecord) -> u32 {
         let existing = self.id_of(vol, r.frn);
-        if existing != NONE && self.entries[existing as usize].alive() {
+        if existing != NONE && (self.entries[existing as usize].alive() || self.entries[existing as usize].flags & F_SYSMETA != 0) {
             self.rename(vol, r.frn, r.parent_frn, &r.name);
             self.update(vol, r.frn, r.size, r.mtime);
             return existing;
@@ -298,6 +347,12 @@ impl Index {
         }
         if r.system {
             flags |= F_SYSTEM;
+        }
+        // 시스템 영역 안에 생긴 것 (예: 지운 파일이 $Extend\$Deleted 로 옮겨짐) → 번호만 기억, 안 보임
+        if self.in_sysmeta(r.parent_frn, p) {
+            self.entries.push(Entry { parent: if p == NONE { root } else { p }, name_off: off, name_len: len, flags: flags | F_SYSMETA | F_DELETED, vol, frn: r.frn as u32, size: 0, mtime: r.mtime, seq: NONE, _pad: 0 });
+            Self::map_set(&mut self.vols[vol as usize].frn_map, r.frn, id);
+            return id;
         }
         self.entries.push(Entry { parent: if p == NONE { root } else { p }, name_off: off, name_len: len, flags, vol, frn: r.frn as u32, size: if r.dir { 0 } else { r.size }, mtime: r.mtime, seq: NONE, _pad: 0 });
         Self::map_set(&mut self.vols[vol as usize].frn_map, r.frn, id);
@@ -334,6 +389,34 @@ impl Index {
         if self.name(id) == name && self.entries[id as usize].parent == newp {
             return;
         }
+        // 시스템 영역으로 들어감(지운 파일이 $Deleted 로) / 시스템 영역에서 나옴
+        let into = self.in_sysmeta(parent_frn, p);
+        let was = self.entries[id as usize].flags & F_SYSMETA != 0;
+        if into && !was {
+            self.remove(vol, frn);
+            self.vols[vol as usize].frn_map[frn as usize] = id; // 번호는 기억
+            let e = &mut self.entries[id as usize];
+            e.flags |= F_SYSMETA;
+            e.parent = newp;
+            return;
+        }
+        if was {
+            if into {
+                self.entries[id as usize].parent = newp;
+                return;
+            }
+            // 보통 위치로 나옴 → 다시 보이게
+            let (off, len) = self.push_name(name);
+            let e = &mut self.entries[id as usize];
+            e.flags &= !(F_SYSMETA | F_DELETED);
+            e.name_off = off;
+            e.name_len = len;
+            e.parent = newp;
+            self.order_insert(id);
+            self.alive_count += 1;
+            self.touched(id);
+            return;
+        }
         self.touched(id);
         self.order_remove(id);
         if self.name(id) != name {
@@ -349,6 +432,17 @@ impl Index {
         if self.entries[id as usize].is_dir() {
             self.dirp = None; // 폴더 이름·위치가 바뀌면 아래 경로가 모두 바뀜
         }
+    }
+
+    /// 부모(번호 parent_frn, 색인 번호 p)가 시스템 영역인지
+    fn in_sysmeta(&self, parent_frn: u64, p: u32) -> bool {
+        if is_metafile(parent_frn) {
+            return true;
+        }
+        if p == NONE {
+            return parent_frn != ROOT_FRN;
+        }
+        self.entries[p as usize].flags & F_SYSMETA != 0
     }
 
     pub fn update(&mut self, vol: u16, frn: u64, size: u64, mtime: u64) {

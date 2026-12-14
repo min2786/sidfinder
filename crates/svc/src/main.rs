@@ -107,6 +107,13 @@ mod win {
         ix.bulk_load(vol, &recs);
         ix.finish();
         println!("RACE index items={} total_ms={} mft_ms={} mem_mb={}", recs.len(), t.elapsed().as_millis(), read.as_millis(), ix.memory_bytes() >> 20);
+        {
+            let root = ix.vols[vol as usize].root;
+            let top: Vec<String> = (0..ix.entries.len() as u32).filter(|&i| ix.entries[i as usize].alive() && ix.entries[i as usize].parent == root).map(|i| ix.name(i).to_string()).collect();
+            let hidden = ix.entries.iter().filter(|e| e.flags & sidfinder_index::store::F_SYSMETA != 0).count();
+            println!("RACE 뿌리 바로 아래 {}개: {:?}", top.len(), top.iter().take(40).collect::<Vec<_>>());
+            println!("RACE 시스템 영역으로 숨김 {}개, 보이는 항목 {}개", hidden, ix.alive_count);
+        }
         drop(recs);
         for q in queries {
             let mut times = Vec::new();

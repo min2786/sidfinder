@@ -3,7 +3,8 @@
 use crate::store::{Entry, Index, Volume};
 use std::io::{self, Read, Write};
 
-const MAGIC: &[u8; 8] = b"SIDFIDX2";
+// 3: 윈도우 내부 시스템 영역($Extend 등)을 빼기 시작 → 예전 색인은 버리고 새로 읽음
+const MAGIC: &[u8; 8] = b"SIDFIDX3";
 
 fn w64(w: &mut impl Write, v: u64) -> io::Result<()> {
     w.write_all(&v.to_le_bytes())

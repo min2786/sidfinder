@@ -382,3 +382,37 @@ fn batch_and_path_sort_match_simple() {
     e2.sort();
     assert_eq!(r, e2.into_iter().map(|x| x.2).collect::<Vec<_>>());
 }
+
+#[test]
+fn windows_system_area_hidden() {
+    let mut ix = Index::new();
+    let v = ix.add_volume("C:");
+    // $Extend(11) 아래 $Deleted(40), 그 안의 지운 파일들 / 부모를 모르는 것 / 보통 파일
+    let recs = vec![
+        rec(40, 11, "$Deleted", true, 0),
+        rec(41, 40, "000200000016730E3643D362", false, 0),
+        rec(42, 40, "00080000000947DF0E907ADE", false, 0),
+        rec(43, 999_999, "orphan_in_system", false, 0),
+        rec(44, 9, "$Repair", false, 0),
+        rec(100, 5, "work", true, 0),
+        rec(101, 100, "a.max", false, 10),
+    ];
+    ix.bulk_load(v, &recs);
+    ix.finish();
+    let all = |ix: &mut Index| q(ix, "", Filter::ALL[0], false);
+    assert_eq!(all(&mut ix), vec!["a.max".to_string(), "work".to_string()]);
+    assert_eq!(ix.alive_count, 3); // 뿌리 C: + 2개
+    // 실시간: 지운 파일이 $Deleted 로 옮겨짐 → 안 보임, 그 안에 새로 생김 → 안 보임
+    ix.rename(v, 101, 40, "00090000000AAAAAAAAAAAAA");
+    ix.upsert(v, &rec(45, 40, "000A0000000BBBBBBBBBBBBB", false, 0));
+    assert_eq!(all(&mut ix), vec!["work".to_string()]);
+    // 다시 보통 폴더로 나오면 보임
+    ix.rename(v, 101, 100, "b.max");
+    assert_eq!(all(&mut ix), vec!["b.max".to_string(), "work".to_string()]);
+    // 묶음 중에도 같게
+    ix.begin_batch();
+    ix.rename(v, 101, 40, "000C0000000CCCCCCCCCCCCC");
+    ix.upsert(v, &rec(102, 100, "c.max", false, 1));
+    ix.end_batch();
+    assert_eq!(all(&mut ix), vec!["c.max".to_string(), "work".to_string()]);
+}
