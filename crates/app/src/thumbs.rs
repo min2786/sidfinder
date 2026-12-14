@@ -8,7 +8,7 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
-use windows::Win32::UI::Shell::{IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK, SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY};
+use windows::Win32::UI::Shell::{IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 pub struct Request {
@@ -120,15 +120,41 @@ fn wic_pixels(path: &str, size: i32) -> Option<(i32, i32, Vec<u8>)> {
 }
 
 /// 셸에서 그림 받기 → 픽셀 (BGRA, 위에서 아래). 그림 파일은 섬네일, 없으면 직접 디코딩, 그 밖은 아이콘
+/// 섬네일을 만들 만한 파일인지 (그림·영상·PDF·3D). 나머지는 아이콘만 (빠름)
+fn wants_thumbnail(path: &str) -> bool {
+    let ext = path.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+    const T: &[&str] = &[
+        "png", "jpg", "jpeg", "jpe", "jfif", "bmp", "gif", "tif", "tiff", "tga", "exr", "hdr", "psd", "psb", "webp", "heic", "heif", "dds", "ico", "svg", "ai",
+        "mp4", "mov", "avi", "mkv", "wmv", "m4v", "mpg", "mpeg", "mts", "m2ts", "webm", "flv",
+        "pdf", "max", "3ds", "blend",
+    ];
+    if !T.contains(&ext.as_str()) {
+        return false;
+    }
+    // 아주 작은 파일은 내용이 없거나 다른 종류 (예: 타입스크립트 .mts)
+    std::fs::metadata(path).map(|m| m.len() >= 1024).unwrap_or(false)
+}
+
+/// 아이콘을 따로 갖는 종류 (실행 파일 등) → 파일마다, 나머지는 확장자마다 한 번만
+fn own_icon(path: &str) -> bool {
+    let ext = path.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+    matches!(ext.as_str(), "exe" | "lnk" | "url" | "ico" | "cpl" | "msc" | "scr" | "appref-ms")
+}
+
 fn shell_pixels(path: &str, size: i32) -> Option<(i32, i32, Vec<u8>)> {
     unsafe {
         let p = wide(path);
         let f: IShellItemImageFactory = SHCreateItemFromParsingName(PCWSTR(p.as_ptr()), None).ok()?;
-        let hb = match f.GetImage(SIZE { cx: size, cy: size }, SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK | SIIGBF_THUMBNAILONLY) {
+        let want = wants_thumbnail(path);
+        let first = if want { f.GetImage(SIZE { cx: size, cy: size }, SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK | SIIGBF_THUMBNAILONLY) } else { f.GetImage(SIZE { cx: size, cy: size }, SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK | SIIGBF_ICONONLY) };
+        let hb = match first {
             Ok(b) => b,
             Err(_) => {
-                if let Some(px) = wic_pixels(path, size) {
-                    return Some(px);
+                // 셸 섬네일이 없으면 그림은 직접 읽고, 그래도 안 되면 아이콘
+                if want {
+                    if let Some(px) = wic_pixels(path, size) {
+                        return Some(px);
+                    }
                 }
                 f.GetImage(SIZE { cx: size, cy: size }, SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK).ok()?
             }
@@ -163,6 +189,14 @@ fn cached_pixels(path: &str, size: i32) -> Option<Arc<(i32, i32, Vec<u8>)>> {
     if path.is_empty() {
         return None; // 빈 칸
     }
+    // 아이콘만 쓰는 종류는 확장자마다 한 번만 받음
+    let key: String = if wants_thumbnail(path) || own_icon(path) {
+        path.to_string()
+    } else {
+        format!("\u{1}{}", path.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_else(|| "(없음)".into()))
+    };
+    let path_for_shell = path;
+    let path = key.as_str();
     {
         let mut g = CACHE.lock().unwrap();
         if let Some(c) = g.as_mut() {
@@ -174,7 +208,7 @@ fn cached_pixels(path: &str, size: i32) -> Option<Arc<(i32, i32, Vec<u8>)>> {
             }
         }
     }
-    let px = Arc::new(shell_pixels(path, size)?);
+    let px = Arc::new(shell_pixels(path_for_shell, size)?);
     let mut g = CACHE.lock().unwrap();
     let c = g.get_or_insert_with(|| Cache { map: Default::default(), order: Default::default(), bytes: 0 });
     if let Some((_, old)) = c.map.insert(path.to_string(), (size, px.clone())) {

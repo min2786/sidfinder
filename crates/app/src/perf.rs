@@ -154,7 +154,7 @@ impl Drop for Held {
 
 /// 섬네일 한 장이 오래 걸렸을 때
 pub fn slow_thumb(path: &str, size: i32, ms: u64) {
-    if ms >= 500 && allow() {
+    if ms >= 1000 && allow() {
         let ext = path.rsplit('.').next().unwrap_or("");
         let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
         warn!("[느림] 섬네일 {}ms · .{} {:.1}MB · {}px · {}", ms, ext, bytes as f64 / 1e6, size, path);
