@@ -49,6 +49,8 @@ Section "설치"
 
   SetOutPath "$INSTDIR"
   File "..\target\release\sidfinder.exe"
+  ; 느림 기록에 함수 이름이 나오게 (없어도 동작)
+  File /nonfatal "..\target\release\sidfinder.pdb"
   File "..\target\release\sidfinder-svc.exe"
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
@@ -99,6 +101,7 @@ Section "Uninstall"
   Delete "$DESKTOP\${APP}.lnk"
   RMDir /r "$SMPROGRAMS\${APP}"
   Delete "$INSTDIR\sidfinder.exe"
+  Delete "$INSTDIR\sidfinder.pdb"
   Delete "$INSTDIR\sidfinder-svc.exe"
   Delete "$INSTDIR\uninstall.exe"
   RMDir "$INSTDIR"

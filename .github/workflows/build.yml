@@ -49,6 +49,7 @@ jobs:
             $b = New-Object System.Drawing.Bitmap 320,180; $g=[System.Drawing.Graphics]::FromImage($b)
             $g.Clear([System.Drawing.Color]::FromArgb(143,163,74)); $g.FillEllipse([System.Drawing.Brushes]::White, 20+$i*6, 50, 70, 70)
             $b.Save(("C:\work\render\003_261202\003_261202_{0:D4}.png" -f $i)); $g.Dispose(); $b.Dispose() }
+          $env:SIDFINDER_PERF_TEST = "1"
           Start-Process "C:\Program Files\SID Finder\sidfinder.exe"
           Start-Sleep 25
           function Shot($name) { $s=[System.Windows.Forms.Screen]::PrimaryScreen.Bounds; $bmp=New-Object System.Drawing.Bitmap $s.Width,$s.Height; [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($s.Location,[System.Drawing.Point]::Empty,$s.Size); $bmp.Save("shots\$name.png") }
@@ -77,7 +78,8 @@ jobs:
           Start-Sleep 3
           Shot "8_explorer_folder_search"
           Get-ChildItem "$env:LOCALAPPDATA\SID Finder" | Format-Table Name,Length
-          Get-Content "$env:LOCALAPPDATA\SID Finder\logs\*.log" -Encoding UTF8 -ErrorAction SilentlyContinue
+          Get-Content "$env:LOCALAPPDATA\SID Finder\logs\*.log" -Encoding UTF8 -ErrorAction SilentlyContinue | ForEach-Object { "APPLOG $_" }
+          Get-ChildItem "C:\Program Files\SID Finder" | Format-Table Name,Length
           Get-Content "$env:ProgramData\SID Finder\logs\*.log" -Encoding UTF8 -ErrorAction SilentlyContinue
       - uses: actions/upload-artifact@v4
         if: always()

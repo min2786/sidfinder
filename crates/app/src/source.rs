@@ -24,6 +24,7 @@ fn db_path() -> PathBuf {
 }
 
 pub fn save(shared: &Shared) {
+    let _p = crate::perf::held("색인 저장(잠금 쥔 채)", 80);
     let mut ix = shared.ix.lock().unwrap();
     if ix.vols.is_empty() {
         return;
@@ -277,7 +278,10 @@ fn run(shared: Arc<Shared>) {
     let mut last_save = Instant::now();
     loop {
         std::thread::sleep(Duration::from_secs(2));
-        let changed = shared.ix.lock().unwrap().refresh_if_dirty();
+        let changed = {
+            let _p = crate::perf::held("시퀀스 다시 계산(잠금 쥔 채)", 80);
+            shared.ix.lock().unwrap().refresh_if_dirty()
+        };
         if changed {
             post_index_changed(&shared);
         }
@@ -341,6 +345,7 @@ fn watch(shared: Arc<Shared>, mode: Mode, vol: u16, letter: char) {
                     continue;
                 }
                 {
+                    let _p = crate::perf::held("실시간 변경 반영(잠금 쥔 채)", 80);
                     let mut ix = shared.ix.lock().unwrap();
                     for c in &ch {
                         match c {

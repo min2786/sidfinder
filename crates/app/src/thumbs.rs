@@ -58,7 +58,9 @@ impl Worker {
                     if req.gen != *g2.lock().unwrap() {
                         continue; // 보기가 바뀌어 필요 없어짐
                     }
+                    let t = std::time::Instant::now();
                     let bmp = make(&req);
+                    crate::perf::slow_thumb(&req.path, req.size, t.elapsed().as_millis() as u64);
                     let done = Box::new(Done { gen: req.gen, key: req.key, bmp });
                     unsafe {
                         let _ = PostMessageW(HWND(h as *mut _), WM_THUMB, WPARAM(0), LPARAM(Box::into_raw(done) as isize));

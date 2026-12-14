@@ -4,6 +4,7 @@
 
 mod shared;
 mod source;
+mod perf;
 #[cfg(windows)]
 mod icons;
 #[cfg(windows)]

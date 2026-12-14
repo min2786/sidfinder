@@ -90,6 +90,7 @@ const TIMER_PLAY: usize = 2;
 const TIMER_REFRESH: usize = 3;
 const TIMER_UPDATE: usize = 4;
 const TIMER_ZOOM: usize = 5;
+const TIMER_PERFTEST: usize = 6;
 
 const PREVIEW_KEY: u64 = 1 << 63;
 const TBM_GETPOS: u32 = 0x0400;
@@ -305,10 +306,20 @@ pub fn run() {
         app().run_search(true);
         // 켠 뒤 잠시 있다가 하루 한 번 조용히 확인
         SetTimer(hwnd, TIMER_UPDATE, 15_000, None);
+        // 시험용: 느림 센서가 잡는지 확인 (환경변수가 있을 때만)
+        if std::env::var_os("SIDFINDER_PERF_TEST").is_some() {
+            SetTimer(hwnd, TIMER_PERFTEST, 8_000, None);
+        }
 
         let accel = make_accels();
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).into() {
+        crate::perf::init();
+        loop {
+            crate::perf::idle();
+            if !GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                break;
+            }
+            crate::perf::beat(msg.message);
             if TranslateAcceleratorW(hwnd, accel, &msg) != 0 {
                 continue;
             }
@@ -496,6 +507,7 @@ impl App {
     }
 
     fn layout(&mut self) {
+        crate::perf::op("화면 배치");
         unsafe {
             let mut rc = RECT::default();
             let _ = GetClientRect(self.hwnd, &mut rc);
@@ -630,6 +642,8 @@ impl App {
     /// 검색 다시 실행. reset=false 면 선택과 스크롤을 지킴 (실시간 갱신)
     fn run_search(&mut self, reset: bool) {
         let text = self.query_text();
+        crate::perf::op(format!("검색 \"{}\"", text.chars().take(60).collect::<String>()));
+        let t_lock = std::time::Instant::now();
         let now = unsafe { GetSystemTimeAsFileTime() };
         let now = ((now.dwHighDateTime as u64) << 32) | now.dwLowDateTime as u64;
         let mut tz = TIME_ZONE_INFORMATION::default();
@@ -644,7 +658,12 @@ impl App {
         let top = send(self.list, LVM_GETTOPINDEX, 0, 0).max(0) as usize;
         {
             let mut ix = self.sh.ix.lock().unwrap();
+            let waited = t_lock.elapsed().as_millis();
+            if waited >= 30 {
+                crate::perf::op_add(&format!(" (색인 잠금 기다림 {waited}ms)"));
+            }
             let r = search(&mut ix, &q, sort, self.st.desc, self.st.group);
+            crate::perf::op_add(&format!(" → {}줄, 검색 {}ms", r.rows.len(), r.micros / 1000));
             self.rows = r.rows;
             self.matched = r.matched;
             self.micros = r.micros;
@@ -750,6 +769,7 @@ impl App {
     // ───────── 섬네일 ─────────
 
     fn apply_view(&mut self) {
+        crate::perf::op(format!("보기 바꾸기 (단계 {})", self.st.view));
         unsafe {
             let z = self.st.view.min(9) as usize;
             let px = self.s(ZOOM_PX[z]);
@@ -925,6 +945,7 @@ impl App {
     }
 
     fn request_preview(&mut self) {
+        crate::perf::op("미리보기");
         let Some(&(_, id)) = self.pv_frames.get(self.pv_pos) else { return };
         let path = self.sh.ix.lock().unwrap().path(id);
         let r = self.preview_img_rect();
@@ -1088,7 +1109,10 @@ impl App {
             Flags: OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST,
             ..Default::default()
         };
-        if !unsafe { GetSaveFileNameW(&mut ofn) }.as_bool() {
+        crate::perf::modal_enter();
+        let picked = unsafe { GetSaveFileNameW(&mut ofn) }.as_bool();
+        crate::perf::modal_exit();
+        if !picked {
             return;
         }
         let n = buf.iter().position(|&c| c == 0).unwrap_or(0);
@@ -1654,6 +1678,14 @@ impl App {
 // ───────── 창 프로시저 ─────────
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    crate::perf::beat(msg);
+    match msg {
+        // 메뉴·대화상자가 열려 기다리는 중 / 창 크기 조절 중에는 재지 않음
+        WM_ENTERIDLE => crate::perf::idle(),
+        WM_ENTERSIZEMOVE | WM_ENTERMENULOOP => crate::perf::modal_enter(),
+        WM_EXITSIZEMOVE | WM_EXITMENULOOP => crate::perf::modal_exit(),
+        _ => {}
+    }
     unsafe {
         if !has_app() {
             return DefWindowProcW(hwnd, msg, wp, lp);
@@ -1707,6 +1739,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     TIMER_SEARCH => {
                         let _ = KillTimer(hwnd, TIMER_SEARCH);
                         a.run_search(true);
+                    }
+                    TIMER_PERFTEST => {
+                        let _ = KillTimer(hwnd, TIMER_PERFTEST);
+                        crate::perf::op("시험용 멈춤");
+                        perf_test_spin(400);
                     }
                     TIMER_ZOOM => {
                         let _ = KillTimer(hwnd, TIMER_ZOOM);
@@ -2001,6 +2038,7 @@ extern "system" fn hover_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id:
 
 /// 목록: Ctrl+휠로 섬네일 크기 10단계
 extern "system" fn list_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
+    crate::perf::beat(msg);
     unsafe {
         if msg == WM_MOUSEWHEEL && (lo(wp.0) as u32 & 0x0008) != 0 && has_app() {
             let delta = hi(wp.0) as i16;
@@ -2026,6 +2064,7 @@ extern "system" fn list_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: 
 
 /// 검색창: ↓ 로 목록, Enter 로 첫 결과 열기, Esc 로 지우기
 extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
+    crate::perf::beat(msg);
     unsafe {
         if msg == WM_KEYDOWN && has_app() {
             let a = app();
@@ -2123,7 +2162,10 @@ fn now_secs() -> i64 {
 
 fn ask(hwnd: HWND, text: &str) -> bool {
     let t = wide(text);
-    unsafe { MessageBoxW(hwnd, PCWSTR(t.as_ptr()), w!("SID Finder 업데이트"), MB_YESNO | MB_ICONQUESTION) == IDYES }
+    crate::perf::modal_enter();
+    let r = unsafe { MessageBoxW(hwnd, PCWSTR(t.as_ptr()), w!("SID Finder 업데이트"), MB_YESNO | MB_ICONQUESTION) == IDYES };
+    crate::perf::modal_exit();
+    r
 }
 
 const COPY_QUERY: usize = 0x5349_4446; // "SIDF"
@@ -2142,6 +2184,16 @@ fn path_query(args: &[String]) -> Option<String> {
     Some(format!("\"{p}\" "))
 }
 
+#[inline(never)]
+fn perf_test_spin(ms: u64) {
+    let t = std::time::Instant::now();
+    let mut x = 0u64;
+    while t.elapsed().as_millis() < ms as u128 {
+        x = std::hint::black_box(x.wrapping_mul(6364136223846793005).wrapping_add(1));
+    }
+    std::hint::black_box(x);
+}
+
 fn info_os() -> Option<()> {
     let dpi = unsafe { GetDpiForSystem() };
     info!("화면 배율 {}%", dpi * 100 / 96);
@@ -2151,7 +2203,9 @@ fn info_os() -> Option<()> {
 fn msg(hwnd: HWND, text: &str) {
     let t = wide(text);
     unsafe {
+        crate::perf::modal_enter();
         MessageBoxW(hwnd, PCWSTR(t.as_ptr()), w!("SID Finder"), MB_OK | MB_ICONINFORMATION);
+        crate::perf::modal_exit();
     }
 }
 
