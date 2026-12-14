@@ -6,7 +6,7 @@ use sidfinder_index::{Index, RawRecord};
 use sidfinder_ntfs::proto::*;
 use sidfinder_ntfs::{error, info, warn};
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Write};
+use std::io::{BufReader, Write};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -24,23 +24,30 @@ fn db_path() -> PathBuf {
 }
 
 pub fn save(shared: &Shared) {
-    let _p = crate::perf::held("색인 저장(잠금 쥔 채)", 80);
-    let mut ix = shared.ix.lock().unwrap();
-    if ix.vols.is_empty() {
-        return;
-    }
+    // 잠금은 메모리에 옮겨 담는 동안만 쥐고, 디스크에 쓰는 건 잠금 없이 (전에는 1초 넘게 화면이 멈췄음)
+    let (buf, count) = {
+        let _p = crate::perf::held("색인 저장 준비(잠금 쥔 채)", 80);
+        let mut ix = shared.ix.lock().unwrap();
+        if ix.vols.is_empty() {
+            return;
+        }
+        let mut buf: Vec<u8> = Vec::with_capacity(ix.memory_bytes() + (1 << 20));
+        if ix.save(&mut buf).is_err() {
+            error!("색인 저장 실패 (메모리)");
+            return;
+        }
+        shared.dirty.store(false, Ordering::SeqCst);
+        (buf, ix.alive_count)
+    };
+    let t = Instant::now();
     let tmp = db_path().with_extension("tmp");
-    let ok = File::create(&tmp).map(|f| {
-        let mut w = BufWriter::with_capacity(4 << 20, f);
-        ix.save(&mut w).is_ok() && w.flush().is_ok()
-    });
-    if matches!(ok, Ok(true)) {
-        let _ = std::fs::rename(&tmp, db_path());
-        info!("색인 저장: {}개", ix.alive_count);
+    let ok = std::fs::write(&tmp, &buf).is_ok() && std::fs::rename(&tmp, db_path()).is_ok();
+    if ok {
+        info!("색인 저장: {}개, {}MB, 쓰기 {}ms", count, buf.len() >> 20, t.elapsed().as_millis());
     } else {
         error!("색인 저장 실패");
+        shared.dirty.store(true, Ordering::SeqCst);
     }
-    shared.dirty.store(false, Ordering::SeqCst);
 }
 
 // ───────── 파이프 ─────────

@@ -222,6 +222,11 @@ fn msg_name(m: u32) -> String {
         0x0203 => "WM_LBUTTONDBLCLK",
         0x0204 => "WM_RBUTTONDOWN",
         0x020A => "WM_MOUSEWHEEL",
+        0x0210 => "WM_PARENTNOTIFY",
+        0x0006 => "WM_ACTIVATE",
+        0x0007 => "WM_SETFOCUS",
+        0x0030 => "WM_SETFONT",
+        0x0047 => "WM_WINDOWPOSCHANGED",
         0x02E0 => "WM_DPICHANGED",
         0x8001 => "색인 바뀜",
         0x8002 => "상태 알림",
@@ -294,7 +299,10 @@ fn symbolize(frames: &[u64]) -> String {
     static READY: OnceLock<bool> = OnceLock::new();
     let ok = *READY.get_or_init(|| unsafe {
         SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS | SYMOPT_LOAD_LINES);
-        SymInitializeW(GetCurrentProcess(), None, true).is_ok()
+        // 프로그램 폴더에서 sidfinder.pdb 를 찾게
+        let dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_string_lossy().to_string())).unwrap_or_default();
+        let w: Vec<u16> = dir.encode_utf16().chain(std::iter::once(0)).collect();
+        SymInitializeW(GetCurrentProcess(), windows::core::PCWSTR(w.as_ptr()), true).is_ok()
     });
     let mut out: Vec<String> = Vec::new();
     let mut os_run = 0;
@@ -326,12 +334,13 @@ fn symbolize(frames: &[u64]) -> String {
                 }
             }
         }
-        let ours = !place.is_empty() || name.starts_with("sidfinder");
+        let module = if name.is_empty() { module_of(a) } else { String::new() };
+        let ours = !place.is_empty() || name.starts_with("sidfinder") || module.starts_with("sidfinder.exe");
         if !ours {
             // 윈도우·라이브러리 안쪽은 이름만 짧게, 연속되면 한 번만
             os_run += 1;
             if os_run <= 2 {
-                out.push(if name.is_empty() { module_of(a) } else { name });
+                out.push(if name.is_empty() { module } else { name });
             } else if os_run == 3 {
                 out.push("…".into());
             }
@@ -340,6 +349,7 @@ fn symbolize(frames: &[u64]) -> String {
         os_run = 0;
         // 내 코드: 함수 이름에서 제네릭 꼬리 정리
         let short = name.split('<').next().unwrap_or(&name).trim_end_matches("::").to_string();
+        let short = if short.is_empty() { module } else { short };
         out.push(if place.is_empty() { short } else { format!("{short} ({place})") });
         if out.len() >= 14 {
             break;
