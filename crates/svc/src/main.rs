@@ -118,8 +118,9 @@ mod win {
                 times.push(t.elapsed().as_secs_f64() * 1000.0);
                 n = r.matched;
             }
+            let first = times[0];
             times.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            println!("RACE sid q=[{q}] count={n} ms={:.1}", times[2]);
+            println!("RACE sid q=[{q}] count={n} ms={:.1} first={:.1}", times[2], first);
         }
     }
 

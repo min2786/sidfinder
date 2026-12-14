@@ -18,7 +18,7 @@ jobs:
       - name: 대결
         shell: pwsh
         run: |
-          $QS = @('png','exe','config','ext:dll','a','windows\ dll','size:>100mb','*.log')
+          $QS = @('png','exe','config','ext:dll','a','windows\ dll','size:>100mb','*.log','system32\ *.exe','sid*')
           $ev = "C:\Program Files\Everything\Everything.exe"
           $es = (Get-Command es.exe).Source
           # --- Everything: 색인 지우고 처음부터 ---

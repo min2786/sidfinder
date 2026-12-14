@@ -73,6 +73,8 @@ pub struct Index {
     pub seqs: Vec<crate::seq::SeqInfo>,
     /// 경로순 순위 (필요할 때 계산)
     pub(crate) path_rank: Option<Vec<u32>>,
+    /// 폴더 전체 경로 (경로 검색할 때 한 번 만들어 재사용)
+    pub(crate) dirp: Option<DirPaths>,
     pub(crate) seq_dirty: bool,
     pub alive_count: usize,
     /// 이름 저장소 안 버려진 바이트 (이름 바뀐 항목) — 저장할 때 정리
@@ -223,6 +225,7 @@ impl Index {
         }
         self.by_name = v;
         self.path_rank = None;
+        self.dirp = None;
     }
 
     fn order_pos(&self, id: u32) -> usize {
@@ -320,6 +323,9 @@ impl Index {
         self.order_insert(id);
         self.touched(id);
         self.path_rank = None;
+        if self.entries[id as usize].is_dir() {
+            self.dirp = None; // 폴더 이름·위치가 바뀌면 아래 경로가 모두 바뀜
+        }
     }
 
     pub fn update(&mut self, vol: u16, frn: u64, size: u64, mtime: u64) {
@@ -355,6 +361,44 @@ impl Index {
     }
 
     // ───────── 경로 ─────────
+
+    /// 모든 폴더의 전체 경로를 한 저장소에 만들어 둠 (case=false 면 소문자)
+    pub(crate) fn build_dir_paths(&mut self, case: bool) {
+        if matches!(&self.dirp, Some(d) if d.case == case) {
+            return;
+        }
+        let n = self.entries.len();
+        let mut slot = vec![NONE; n];
+        let mut span: Vec<(u32, u32)> = Vec::new();
+        let mut buf: Vec<u8> = Vec::new();
+        let mut stack: Vec<u32> = Vec::new();
+        for id in 0..n {
+            let e = &self.entries[id];
+            if !e.is_dir() || !e.alive() || slot[id] != NONE {
+                continue;
+            }
+            stack.clear();
+            let mut cur = id as u32;
+            while cur != NONE && slot[cur as usize] == NONE && stack.len() < 256 {
+                stack.push(cur);
+                cur = self.entries[cur as usize].parent;
+            }
+            for &d in stack.iter().rev() {
+                let de = &self.entries[d as usize];
+                let start = buf.len();
+                if de.parent != NONE && slot[de.parent as usize] != NONE {
+                    let (a, l) = span[slot[de.parent as usize] as usize];
+                    buf.extend_from_within(a as usize..(a + l) as usize);
+                    buf.push(b'\\');
+                }
+                let r = de.name_off as usize..de.name_off as usize + de.name_len as usize;
+                buf.extend_from_slice(if case { &self.names[r] } else { &self.lower[r] });
+                slot[d as usize] = span.len() as u32;
+                span.push((start as u32, (buf.len() - start) as u32));
+            }
+        }
+        self.dirp = Some(DirPaths { case, slot, span, buf });
+    }
 
     pub fn path_into(&self, id: u32, out: &mut String) {
         out.clear();
@@ -448,5 +492,29 @@ impl Index {
             + self.by_name.capacity() * 4
             + self.vols.iter().map(|v| v.frn_map.capacity() * 4).sum::<usize>()
             + self.seqs.capacity() * std::mem::size_of::<crate::seq::SeqInfo>()
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DirPaths {
+    pub case: bool,
+    /// 항목 번호 → 폴더 칸 (폴더가 아니거나 나중에 생긴 폴더는 NONE)
+    pub slot: Vec<u32>,
+    pub span: Vec<(u32, u32)>,
+    pub buf: Vec<u8>,
+}
+
+impl DirPaths {
+    #[inline]
+    pub fn of(&self, id: u32) -> Option<u32> {
+        match self.slot.get(id as usize) {
+            Some(&s) if s != NONE => Some(s),
+            _ => None,
+        }
+    }
+    #[inline]
+    pub fn path(&self, s: u32) -> &[u8] {
+        let (a, l) = self.span[s as usize];
+        &self.buf[a as usize..(a + l) as usize]
     }
 }

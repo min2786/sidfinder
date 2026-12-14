@@ -93,8 +93,12 @@ pub(crate) enum Matcher {
     Sub(Finder<'static>),
     /// 전체 단어 일치
     Word(Vec<u8>),
-    /// 와일드카드 (이름 전체)
-    Glob(Vec<u8>),
+    /// 와일드카드 (이름 전체) + 미리 거를 글자 조각
+    Glob(Vec<u8>, Option<Finder<'static>>),
+    /// `abc*` / `*.log` / `abc` 처럼 간단한 와일드카드는 바로 비교
+    Prefix(Vec<u8>),
+    Suffix(Vec<u8>),
+    Exact(Vec<u8>),
     Regex(regex::bytes::Regex),
 }
 
@@ -359,7 +363,7 @@ pub fn parse(q: &str, filter: Filter, opt: Options, now: u64, tz_min: i64) -> Qu
                     }
                 }
             } else if a.contains('*') || a.contains('?') {
-                Matcher::Glob(glob_to_bytes(&a, opt.case))
+                glob_matcher(glob_to_bytes(&a, opt.case))
             } else if opt.whole_word {
                 Matcher::Word(glob_to_bytes(&a, opt.case))
             } else {
@@ -376,6 +380,43 @@ pub fn parse(q: &str, filter: Filter, opt: Options, now: u64, tz_min: i64) -> Qu
         out.empty = false;
     }
     out
+}
+
+/// 와일드카드를 가장 빠른 비교 방식으로
+fn glob_matcher(pat: Vec<u8>) -> Matcher {
+    if !pat.contains(&b'?') {
+        let lead = pat.first() == Some(&b'*');
+        let trail = pat.len() > 1 && pat.last() == Some(&b'*');
+        let a = pat.iter().position(|&b| b != b'*').unwrap_or(pat.len());
+        let b = pat.iter().rposition(|&b| b != b'*').map(|i| i + 1).unwrap_or(a);
+        let inner = pat[a..b].to_vec();
+        if !inner.contains(&b'*') && (a <= 1) && (pat.len() - b <= 1) {
+            return match (lead, trail || (lead && inner.is_empty())) {
+                (true, true) => Matcher::Sub(Finder::new(&inner).into_owned()),
+                (true, false) => Matcher::Suffix(inner),
+                (false, true) => Matcher::Prefix(inner),
+                (false, false) => Matcher::Exact(inner),
+            };
+        }
+    }
+    // 가장 긴 글자 조각으로 먼저 거름
+    let lit = pat.split(|&b| b == b'*' || b == b'?').max_by_key(|x| x.len()).filter(|x| x.len() >= 2).map(|x| Finder::new(x).into_owned());
+    Matcher::Glob(pat, lit)
+}
+
+impl Matcher {
+    #[inline]
+    pub(crate) fn is_match(&self, hay: &[u8]) -> bool {
+        match self {
+            Matcher::Sub(f) => f.find(hay).is_some(),
+            Matcher::Word(w) => word_match(w, hay),
+            Matcher::Glob(g, lit) => lit.as_ref().map_or(true, |f| f.find(hay).is_some()) && glob_match(g, hay),
+            Matcher::Prefix(p) => hay.starts_with(p),
+            Matcher::Suffix(p) => hay.ends_with(p),
+            Matcher::Exact(p) => hay == p.as_slice(),
+            Matcher::Regex(r) => r.is_match(hay),
+        }
+    }
 }
 
 pub(crate) fn glob_match(pat: &[u8], s: &[u8]) -> bool {

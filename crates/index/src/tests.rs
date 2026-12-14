@@ -236,3 +236,76 @@ fn folder_scope_from_explorer() {
     let r = q(&mut ix, "\"C:\\work\\momos\\\" new (3)", Filter::ALL[0], false);
     assert_eq!(r, vec!["new (3).png".to_string()]);
 }
+
+/// 느리지만 확실한 기준: 항목마다 전체 경로를 만들어 비교
+fn naive(ix: &Index, q: &str, case: bool) -> Vec<u32> {
+    let parsed = parse(q, Filter::All, Options { case, ..Default::default() }, NOW, 540);
+    let mut out = vec![];
+    let mut buf = Vec::new();
+    for &id in &ix.by_name {
+        let e = &ix.entries[id as usize];
+        if e.parent == crate::store::NONE {
+            continue;
+        }
+        if case {
+            buf.clear();
+            buf.extend_from_slice(ix.path(id).as_bytes());
+        } else {
+            ix.lower_path_into(id, &mut buf);
+        }
+        let name: Vec<u8> = if case { ix.name(id).as_bytes().to_vec() } else { ix.lower_name(id).to_vec() };
+        let ok = parsed.terms.iter().all(|t| t.alts.iter().any(|a| a.m.is_match(if a.path { &buf } else { &name })) != t.neg);
+        if ok {
+            out.push(id);
+        }
+    }
+    out
+}
+
+#[test]
+fn fast_search_matches_naive() {
+    // 간단한 난수로 폴더 트리 만들기
+    let mut seed = 12345u64;
+    let mut rnd = |m: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % m
+    };
+    let parts = ["Work", "render", "ab", "bc", "Max", "규원", "a.b", "log", "x"];
+    let mut ix = Index::new();
+    let v = ix.add_volume("C:");
+    let mut recs = vec![];
+    let mut dirs = vec![5u64];
+    for frn in 100..6000u64 {
+        let p = dirs[rnd(dirs.len() as u64) as usize];
+        let dir = rnd(4) == 0;
+        let name = format!("{}{}{}", parts[rnd(9) as usize], parts[rnd(9) as usize], if dir { String::new() } else { [".png", ".log", ".max", ""][rnd(4) as usize].to_string() });
+        recs.push(rec(frn, p, &name, dir, rnd(1000)));
+        if dir {
+            dirs.push(frn);
+        }
+    }
+    ix.bulk_load(v, &recs);
+    ix.finish();
+    let qs = ["ab\\", "\\bc", "b\\r", "work\\render", "rk\\ab", "*.log", "ab*", "*x", "a?b", "*b*c*", "!ab\\ x", "path:규원 png", "c:\\work", "x\\x", "ab\\|bc\\ log"];
+    let check = |ix: &mut Index| {
+        for q in qs {
+            for case in [false, true] {
+                let parsed = parse(q, Filter::All, Options { case, ..Default::default() }, NOW, 540);
+                let fast = search(ix, &parsed, SortKey::Name, false, false).rows;
+                assert_eq!(fast, naive(ix, q, case), "query {q} case {case}");
+            }
+        }
+    };
+    check(&mut ix);
+    // 폴더 이름 바꾸기 / 옮기기 / 새 폴더 → 캐시가 맞게 바뀌는지
+    ix.rename(v, dirs[3], dirs[5], "zz Work");
+    check(&mut ix);
+    ix.upsert(v, &rec(9000, dirs[2], "newdir ab", true, 0));
+    ix.upsert(v, &rec(9001, 9000, "inside bc.log", false, 1));
+    ix.upsert(v, &rec(9002, dirs[1], "late x.log", false, 1));
+    check(&mut ix);
+    ix.remove(v, dirs[4]);
+    check(&mut ix);
+}
