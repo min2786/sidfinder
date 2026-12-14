@@ -25,6 +25,8 @@ const MAX_PER_MIN: u32 = 30;
 static START: OnceLock<Instant> = OnceLock::new();
 static LAST_BEAT: AtomicU64 = AtomicU64::new(0);
 static IDLE: AtomicBool = AtomicBool::new(true);
+/// 메시지 루프가 GetMessage 안에서 기다리는 중 (다른 프로그램이 보낸 메시지가 이 안에서 처리됨)
+static IN_GETMSG: AtomicBool = AtomicBool::new(false);
 static MODAL: AtomicU32 = AtomicU32::new(0);
 static LAST_MSG: AtomicU32 = AtomicU32::new(0);
 static MAIN_THREAD: AtomicUsize = AtomicUsize::new(0);
@@ -92,6 +94,24 @@ pub fn idle() {
     IDLE.store(true, SeqCst);
     if let Ok(mut o) = OP.lock() {
         o.clear();
+    }
+}
+
+/// 메시지 루프: GetMessage 직전/직후
+pub fn wait_begin() {
+    idle();
+    IN_GETMSG.store(true, SeqCst);
+}
+pub fn wait_end(msg: u32) {
+    IN_GETMSG.store(false, SeqCst);
+    beat(msg);
+}
+
+/// 창 프로시저 끝: GetMessage 안에서 불려 온 것(다른 프로그램이 보낸 메시지)이면 다시 기다림 상태로
+#[inline]
+pub fn leave() {
+    if IN_GETMSG.load(SeqCst) {
+        idle();
     }
 }
 

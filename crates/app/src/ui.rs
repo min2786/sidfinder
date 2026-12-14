@@ -382,11 +382,12 @@ pub fn run() {
         let mut msg = MSG::default();
         crate::perf::init();
         loop {
-            crate::perf::idle();
-            if !GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            crate::perf::wait_begin();
+            let got = GetMessageW(&mut msg, None, 0, 0).as_bool();
+            crate::perf::wait_end(msg.message);
+            if !got {
                 break;
             }
-            crate::perf::beat(msg.message);
             if TranslateAcceleratorW(hwnd, accel, &msg) != 0 {
                 continue;
             }
@@ -1774,6 +1775,12 @@ impl App {
 // ───────── 창 프로시저 ─────────
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let r = wndproc_inner(hwnd, msg, wp, lp);
+    crate::perf::leave();
+    r
+}
+
+fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     crate::perf::beat(msg);
     match msg {
         // 메뉴·대화상자가 열려 기다리는 중 / 창 크기 조절 중에는 재지 않음
@@ -2145,6 +2152,12 @@ extern "system" fn hover_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id:
 
 /// 목록: Ctrl+휠로 섬네일 크기 10단계
 extern "system" fn list_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
+    let r = list_proc_inner(hwnd, msg, wp, lp, _id, _data);
+    crate::perf::leave();
+    r
+}
+
+fn list_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
     crate::perf::beat(msg);
     unsafe {
         if msg == WM_MOUSEWHEEL && (lo(wp.0) as u32 & 0x0008) != 0 && has_app() {
@@ -2171,6 +2184,12 @@ extern "system" fn list_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: 
 
 /// 검색창: ↓ 로 목록, Enter 로 첫 결과 열기, Esc 로 지우기
 extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
+    let r = edit_proc_inner(hwnd, msg, wp, lp, _id, _data);
+    crate::perf::leave();
+    r
+}
+
+fn edit_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
     crate::perf::beat(msg);
     unsafe {
         if msg == WM_KEYDOWN && has_app() {
