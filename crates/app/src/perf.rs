@@ -350,8 +350,9 @@ fn symbolize(frames: &[u64]) -> String {
         // 내 코드: 함수 이름에서 제네릭 꼬리 정리
         let short = name.split('<').next().unwrap_or(&name).trim_end_matches("::").to_string();
         let short = if short.is_empty() { module } else { short };
+        let stop = short == "sidfinder::ui::run"; // 그 아래(프로그램 시작 부분)는 늘 같아서 생략
         out.push(if place.is_empty() { short } else { format!("{short} ({place})") });
-        if out.len() >= 14 {
+        if stop || out.len() >= 14 {
             break;
         }
     }
