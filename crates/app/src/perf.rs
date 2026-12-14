@@ -34,6 +34,8 @@ static OP: Mutex<String> = Mutex::new(String::new());
 static GAPS: Mutex<Vec<Gap>> = Mutex::new(Vec::new());
 /// (멈춤이 시작된 시각, 찍은 스택)
 static SAMPLE: Mutex<Option<(u64, Vec<u64>)>> = Mutex::new(None);
+/// 스택을 찍어 보니 "메시지 기다리는 중"이었던 구간 (그 구간 시작 시각)
+static WAITING_AT: AtomicU64 = AtomicU64::new(0);
 static COUNT: AtomicU64 = AtomicU64::new(0);
 static WORST: AtomicU64 = AtomicU64::new(0);
 
@@ -68,7 +70,8 @@ pub fn init() {
 fn close_gap(now: u64) {
     let prev = LAST_BEAT.swap(now, SeqCst);
     let was_idle = IDLE.load(SeqCst);
-    if !was_idle && MODAL.load(SeqCst) == 0 && now.saturating_sub(prev) >= SLOW_MS {
+    let waited = WAITING_AT.load(SeqCst) == prev;
+    if !was_idle && !waited && MODAL.load(SeqCst) == 0 && now.saturating_sub(prev) >= SLOW_MS {
         let op = OP.lock().map(|o| o.clone()).unwrap_or_default();
         if let Ok(mut g) = GAPS.lock() {
             if g.len() < 64 {
@@ -178,6 +181,11 @@ fn watch() {
         if busy && sampled_for != beat && now_ms().saturating_sub(beat) >= SAMPLE_MS {
             sampled_for = beat;
             if let Some(frames) = capture_main() {
+                // 맨 위가 메시지 기다리기(윈도우의 대기 루프: 스크롤바 끌기·클릭 확인 등)면 바쁜 게 아님
+                if frames.first().map(|&a| is_waiting(a)).unwrap_or(false) {
+                    WAITING_AT.store(beat, SeqCst);
+                    continue;
+                }
                 if let Ok(mut s) = SAMPLE.lock() {
                     *s = Some((beat, frames));
                 }
@@ -372,6 +380,17 @@ fn symbolize(frames: &[u64]) -> String {
         }
     }
     out.join(" ← ")
+}
+
+/// 주소가 "메시지를 기다리는" 윈도우 함수 안인지
+#[cfg(windows)]
+fn is_waiting(a: u64) -> bool {
+    let name = symbolize(&[a]);
+    ["GetMessage", "WaitMessage", "MsgWaitForMultipleObjects", "PeekMessage", "NtUserGetMessage"].iter().any(|w| name.contains(w))
+}
+#[cfg(not(windows))]
+fn is_waiting(_a: u64) -> bool {
+    false
 }
 
 #[cfg(windows)]
