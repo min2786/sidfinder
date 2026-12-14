@@ -18,7 +18,7 @@ jobs:
       - name: 대결
         shell: pwsh
         run: |
-          $Q = @('png','exe','config','ext:dll','a','windows\ dll','size:>100mb','*.log')
+          $QS = @('png','exe','config','ext:dll','a','windows\ dll','size:>100mb','*.log')
           $ev = "C:\Program Files\Everything\Everything.exe"
           $es = (Get-Command es.exe).Source
           # --- Everything: 색인 지우고 처음부터 ---
@@ -40,7 +40,7 @@ jobs:
           # es.exe 자체 실행 시간 (빼기용)
           $base = @(1..7 | % { (Measure-Command { & $es -get-everything-version | Out-Null }).TotalMilliseconds } | Sort-Object)[3]
           "RACE es_overhead_ms=$([math]::Round($base,1))"
-          foreach ($q in $Q) {
+          foreach ($q in $QS) {
             $args2 = $q -split ' '
             $t = @(1..5 | % { (Measure-Command { & $es -get-result-count @args2 | Out-Null }).TotalMilliseconds } | Sort-Object)[2]
             $n = & $es -get-result-count @args2
@@ -48,4 +48,4 @@ jobs:
           }
           Get-Process Everything | Stop-Process -Force
           # --- SID Finder 엔진 ---
-          & .\target\release\sidfinder-svc.exe race C @Q
+          & .\target\release\sidfinder-svc.exe race C @QS
