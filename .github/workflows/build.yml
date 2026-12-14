@@ -70,7 +70,12 @@ jobs:
           $ws.SendKeys("{LEFT}"); Start-Sleep 1
           $ws.SendKeys("u"); Start-Sleep 6
           Shot "7_update_check"
-          $ws.SendKeys("{ENTER}")
+          $ws.SendKeys("{ENTER}"); Start-Sleep 1
+          # 탐색기 오른쪽 버튼 메뉴 (레지스트리) + 폴더에서 검색 실행
+          reg query "HKLM\Software\Classes\Directory\Background\shell\SIDFinder" /s
+          Start-Process "C:\Program Files\SID Finder\sidfinder.exe" -ArgumentList '--path "C:\work\render"'
+          Start-Sleep 3
+          Shot "8_explorer_folder_search"
           Get-ChildItem "$env:LOCALAPPDATA\SID Finder" | Format-Table Name,Length
           Get-Content "$env:LOCALAPPDATA\SID Finder\logs\*.log" -Encoding UTF8 -ErrorAction SilentlyContinue
           Get-Content "$env:ProgramData\SID Finder\logs\*.log" -Encoding UTF8 -ErrorAction SilentlyContinue

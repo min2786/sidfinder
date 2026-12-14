@@ -222,3 +222,17 @@ fn bench_million() {
     }
     println!("실시간 추가 1000개: {:?}", t.elapsed());
 }
+
+#[test]
+fn folder_scope_from_explorer() {
+    // 탐색기 오른쪽 버튼 → `"C:\폴더\" ` (공백 있는 폴더 포함)
+    let mut ix = sample();
+    let r = q(&mut ix, "\"C:\\work\\momos\\\" ", Filter::ALL[0], false);
+    assert!(r.contains(&"Readme.TXT".to_string()), "{r:?}");
+    assert!(!r.iter().any(|n| n.ends_with(".max") && n.starts_with("003")), "{r:?}");
+    // 이어서 친 글자로 좁히기
+    let r = q(&mut ix, "\"C:\\work\\momos\\\" new", Filter::ALL[0], false);
+    assert_eq!(r.len(), 8, "{r:?}");
+    let r = q(&mut ix, "\"C:\\work\\momos\\\" new (3)", Filter::ALL[0], false);
+    assert_eq!(r, vec!["new (3).png".to_string()]);
+}

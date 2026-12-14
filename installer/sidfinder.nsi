@@ -64,6 +64,16 @@ Section "설치"
   CreateShortcut "$SMPROGRAMS\${APP}\${APP}.lnk" "$INSTDIR\sidfinder.exe"
   CreateShortcut "$DESKTOP\${APP}.lnk" "$INSTDIR\sidfinder.exe"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Run" "SIDFinder" '"$INSTDIR\sidfinder.exe" --background'
+  ; 탐색기 오른쪽 버튼: 폴더 빈 곳 / 폴더 / 드라이브 → "SID Finder 검색..."
+  WriteRegStr HKLM "Software\Classes\Directory\Background\shell\SIDFinder" "" "SID Finder 검색..."
+  WriteRegStr HKLM "Software\Classes\Directory\Background\shell\SIDFinder" "Icon" '"$INSTDIR\sidfinder.exe",0'
+  WriteRegStr HKLM "Software\Classes\Directory\Background\shell\SIDFinder\command" "" '"$INSTDIR\sidfinder.exe" --path "%V"'
+  WriteRegStr HKLM "Software\Classes\Directory\shell\SIDFinder" "" "SID Finder 검색..."
+  WriteRegStr HKLM "Software\Classes\Directory\shell\SIDFinder" "Icon" '"$INSTDIR\sidfinder.exe",0'
+  WriteRegStr HKLM "Software\Classes\Directory\shell\SIDFinder\command" "" '"$INSTDIR\sidfinder.exe" --path "%1"'
+  WriteRegStr HKLM "Software\Classes\Drive\shell\SIDFinder" "" "SID Finder 검색..."
+  WriteRegStr HKLM "Software\Classes\Drive\shell\SIDFinder" "Icon" '"$INSTDIR\sidfinder.exe",0'
+  WriteRegStr HKLM "Software\Classes\Drive\shell\SIDFinder\command" "" '"$INSTDIR\sidfinder.exe" --path "%1"'
 
   ; 프로그램 추가/제거
   WriteRegStr HKLM "${UNINST}" "DisplayName" "${APP}"
@@ -82,6 +92,9 @@ Section "Uninstall"
   Sleep 800
   nsExec::Exec 'sc delete ${SVC}'
   DeleteRegValue HKLM "Software\Microsoft\Windows\CurrentVersion\Run" "SIDFinder"
+  DeleteRegKey HKLM "Software\Classes\Directory\Background\shell\SIDFinder"
+  DeleteRegKey HKLM "Software\Classes\Directory\shell\SIDFinder"
+  DeleteRegKey HKLM "Software\Classes\Drive\shell\SIDFinder"
   DeleteRegKey HKLM "${UNINST}"
   Delete "$DESKTOP\${APP}.lnk"
   RMDir /r "$SMPROGRAMS\${APP}"

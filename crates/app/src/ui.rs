@@ -187,7 +187,15 @@ pub fn run() {
             let _m = CreateMutexW(None, true, w!("SIDFinderSingleInstance"));
             if GetLastError() == ERROR_ALREADY_EXISTS {
                 if let Ok(h) = FindWindowW(CLASS, None) {
-                    let _ = PostMessageW(h, WM_TRAY, WPARAM(0), LPARAM(WM_LBUTTONUP as isize));
+                    let _ = AllowSetForegroundWindow(ASFW_ANY);
+                    if let Some(q) = path_query(&args) {
+                        // 탐색기 오른쪽 버튼 → 이미 켜진 창에 폴더 검색 넘기기
+                        let mut w: Vec<u16> = q.encode_utf16().collect();
+                        let cds = COPYDATASTRUCT { dwData: COPY_QUERY, cbData: (w.len() * 2) as u32, lpData: w.as_mut_ptr() as *mut c_void };
+                        SendMessageW(h, WM_COPYDATA, WPARAM(0), LPARAM(&cds as *const _ as isize));
+                    } else {
+                        let _ = PostMessageW(h, WM_TRAY, WPARAM(0), LPARAM(WM_LBUTTONUP as isize));
+                    }
                 }
                 return;
             }
@@ -287,6 +295,9 @@ pub fn run() {
         let _ = RegisterHotKey(hwnd, HOTKEY_ID, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'F' as u32);
         crate::source::start(sh);
         let _ = SetFocus(app().edit);
+        if let Some(q) = path_query(&args) {
+            app().set_query(&q);
+        }
         app().run_search(true);
         // 켠 뒤 잠시 있다가 하루 한 번 조용히 확인
         SetTimer(hwnd, TIMER_UPDATE, 15_000, None);
@@ -767,6 +778,18 @@ impl App {
             }
         }
         self.update_status();
+    }
+
+    /// 검색창에 글 넣고 커서를 끝으로 (바로 이어서 칠 수 있게)
+    fn set_query(&mut self, q: &str) {
+        unsafe {
+            let w = wide(q);
+            let _ = SetWindowTextW(self.edit, PCWSTR(w.as_ptr()));
+            send(self.edit, EM_SETSEL, usize::MAX, -1);
+            let _ = SetForegroundWindow(self.hwnd);
+            let _ = SetFocus(self.edit);
+        }
+        self.run_search(true);
     }
 
     /// Ctrl+휠: 한 단계씩 확대·축소 (가장 작으면 자세히)
@@ -1764,6 +1787,18 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 a.on_thumb(d);
                 LRESULT(0)
             }
+            WM_COPYDATA => {
+                let cds = &*(lp.0 as *const COPYDATASTRUCT);
+                if cds.dwData == COPY_QUERY && !cds.lpData.is_null() {
+                    let w = std::slice::from_raw_parts(cds.lpData as *const u16, cds.cbData as usize / 2);
+                    let q = String::from_utf16_lossy(w);
+                    info!("탐색기에서 검색: {}", q.trim());
+                    a.show();
+                    a.set_query(&q);
+                    return LRESULT(1);
+                }
+                LRESULT(0)
+            }
             WM_TRAY => {
                 match lp.0 as u32 {
                     WM_LBUTTONUP | WM_LBUTTONDBLCLK => a.show(),
@@ -2057,6 +2092,22 @@ fn now_secs() -> i64 {
 fn ask(hwnd: HWND, text: &str) -> bool {
     let t = wide(text);
     unsafe { MessageBoxW(hwnd, PCWSTR(t.as_ptr()), w!("SID Finder 업데이트"), MB_YESNO | MB_ICONQUESTION) == IDYES }
+}
+
+const COPY_QUERY: usize = 0x5349_4446; // "SIDF"
+
+/// `--path <폴더>` → `"C:\폴더\" ` (그 폴더 아래만 찾기, Everything 과 같은 방식)
+fn path_query(args: &[String]) -> Option<String> {
+    let i = args.iter().position(|a| a == "--path")?;
+    let p = args.get(i + 1)?.trim().trim_matches('"');
+    if p.is_empty() {
+        return None;
+    }
+    let mut p = p.to_string();
+    if !p.ends_with('\\') {
+        p.push('\\');
+    }
+    Some(format!("\"{p}\" "))
 }
 
 fn info_os() -> Option<()> {
