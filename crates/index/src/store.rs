@@ -245,9 +245,22 @@ impl Index {
     }
 
     fn order_remove(&mut self, id: u32) {
-        if let Some(b) = &mut self.batch {
-            b.add.retain(|&x| x != id);
-            b.del.insert(id);
+        if self.batch.is_some() {
+            // 이번 묶음에서 넣은 것이면 넣기만 취소
+            let b = self.batch.as_mut().unwrap();
+            if let Some(i) = b.add.iter().position(|&x| x == id) {
+                b.add.swap_remove(i);
+                return;
+            }
+            // 묶음 동안 이름순 목록은 그대로이므로 지금 위치가 끝까지 유효
+            let p = self.order_pos(id);
+            let hit = self.by_name.get(p) == Some(&id);
+            let b = self.batch.as_mut().unwrap();
+            if hit {
+                b.del_pos.push(p);
+            } else {
+                b.del_slow.insert(id);
+            }
             return;
         }
         let p = self.order_pos(id);
@@ -384,37 +397,50 @@ impl Index {
     /// 모아 둔 넣기·빼기를 이름순 목록에 한 번에 반영 (병합)
     pub fn end_batch(&mut self) {
         let Some(mut b) = self.batch.take() else { return };
-        if b.add.is_empty() && b.del.is_empty() {
-            return;
-        }
-        if !b.del.is_empty() {
-            self.by_name.retain(|x| !b.del.contains(x));
-        }
-        if b.add.is_empty() {
+        if b.add.is_empty() && b.del_pos.is_empty() && b.del_slow.is_empty() {
             return;
         }
         fn key(ix: &Index, i: u32) -> &[u8] {
             let e = &ix.entries[i as usize];
             &ix.lower[e.name_off as usize..e.name_off as usize + e.name_len as usize]
         }
-        b.add.sort_unstable_by(|&a, &c| key(self, a).cmp(key(self, c)).then(a.cmp(&c)));
-        b.add.dedup();
-        let old = std::mem::take(&mut self.by_name);
-        let mut out = Vec::with_capacity(old.len() + b.add.len());
-        let (mut i, mut j) = (0, 0);
-        while i < old.len() && j < b.add.len() {
-            let (x, y) = (old[i], b.add[j]);
-            if (key(self, x), x) <= (key(self, y), y) {
-                out.push(x);
-                i += 1;
-            } else {
-                out.push(y);
-                j += 1;
+        let mut cur = std::mem::take(&mut self.by_name);
+        // 1) 빼기: 위치를 알고 있으니 덩어리째 복사
+        if !b.del_pos.is_empty() {
+            b.del_pos.sort_unstable();
+            b.del_pos.dedup();
+            let mut out = Vec::with_capacity(cur.len());
+            let mut last = 0;
+            for &p in &b.del_pos {
+                out.extend_from_slice(&cur[last..p]);
+                last = p + 1;
             }
+            out.extend_from_slice(&cur[last..]);
+            cur = out;
         }
-        out.extend_from_slice(&old[i..]);
-        out.extend_from_slice(&b.add[j..]);
-        self.by_name = out;
+        if !b.del_slow.is_empty() {
+            cur.retain(|x| !b.del_slow.contains(x));
+        }
+        // 2) 넣기: 정렬해 두고 이진 탐색으로 자리를 찾아 덩어리째 복사
+        if !b.add.is_empty() {
+            b.add.sort_unstable_by(|&a, &c| key(self, a).cmp(key(self, c)).then(a.cmp(&c)));
+            b.add.dedup();
+            let mut out = Vec::with_capacity(cur.len() + b.add.len());
+            let mut last = 0;
+            for &a in &b.add {
+                let ka = key(self, a);
+                let p = last + cur[last..].partition_point(|&o| {
+                    let ko = key(self, o);
+                    ko < ka || (ko == ka && o < a)
+                });
+                out.extend_from_slice(&cur[last..p]);
+                out.push(a);
+                last = p;
+            }
+            out.extend_from_slice(&cur[last..]);
+            cur = out;
+        }
+        self.by_name = cur;
     }
 
     // ───────── 경로 ─────────
@@ -552,7 +578,10 @@ pub(crate) struct DirPaths {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Batch {
     pub add: Vec<u32>,
-    pub del: std::collections::HashSet<u32>,
+    /// 뺄 항목의 이름순 목록 위치
+    pub del_pos: Vec<usize>,
+    /// 위치를 못 찾은 것 (드묾)
+    pub del_slow: std::collections::HashSet<u32>,
 }
 
 impl DirPaths {
