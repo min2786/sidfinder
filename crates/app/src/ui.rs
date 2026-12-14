@@ -1759,6 +1759,11 @@ impl App {
     fn quit(&mut self) {
         info!("SID Finder 끝냄");
         self.save_window();
+        // 끝낼 때 저장: 창을 먼저 숨기고 저장 (사용 중 멈춤이 아니므로 재지 않음)
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+        }
+        crate::perf::modal_enter();
         crate::source::save(&self.sh);
         unsafe {
             if self.tray {
