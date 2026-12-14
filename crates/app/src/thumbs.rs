@@ -262,8 +262,9 @@ pub fn make(req: &Request) -> HBITMAP {
         for c in canvas.chunks_exact_mut(4) {
             c.copy_from_slice(&[255, 255, 255, 255]);
         }
-        let inset = if req.badge.is_some() { (n / 28).max(3) } else { 0 };
-        let inner = n - inset * 2;
+        // 시퀀스: 뒤에 두 장이 겹쳐 깔린 모양 (시안 A). 그림은 왼쪽 아래로, 뒷장은 오른쪽 위로 한 칸씩
+        let step = if req.badge.is_some() { (n / 24).max(2) } else { 0 };
+        let inner = n - step * 2;
         if let Some(src) = cached_pixels(&req.path, inner) {
             let (sw, sh, spx) = (src.0, src.1, &src.2);
             // 칸에 맞게 크기 조절 (원본 줄 폭을 지켜서 — 줄무늬 방지)
@@ -271,20 +272,23 @@ pub fn make(req: &Request) -> HBITMAP {
             let w = ((sw as f32 * k).round() as i32).clamp(1, inner);
             let h = ((sh as f32 * k).round() as i32).clamp(1, inner);
             let px = resample(spx, sw, sh, w, h);
-            let ox = inset * 2 + (inner - w) / 2 - inset;
-            let oy = inset + (inner - h) / 2;
+            let ox = (inner - w) / 2;
+            let oy = step * 2 + (inner - h) / 2;
             let any_alpha = px.chunks_exact(4).any(|p| p[3] != 0);
-            // 시퀀스: 뒤에 한 장 겹친 테두리
-            if req.badge.is_some() {
-                let (x0, y0, x1, y1) = (ox + inset, oy - inset, ox + w + inset, oy + h - inset);
+            let mut rect = |x0: i32, y0: i32, x1: i32, y1: i32, bgr: [u8; 3]| {
                 for y in y0.max(0)..y1.min(n) {
                     for x in x0.max(0)..x1.min(n) {
-                        let edge = y == y0 || x == x1 - 1;
+                        // 바깥 1px 은 흰 선 (장 사이 구분)
+                        let edge = y == y0 || y == y1 - 1 || x == x0 || x == x1 - 1;
                         let o = ((y * n + x) * 4) as usize;
-                        let v: u8 = if edge { 170 } else { 232 };
-                        canvas[o..o + 4].copy_from_slice(&[v, v, v, 255]);
+                        canvas[o..o + 3].copy_from_slice(if edge { &[255, 255, 255] } else { &bgr });
+                        canvas[o + 3] = 255;
                     }
                 }
+            };
+            if req.badge.is_some() {
+                rect(ox + step * 2, oy - step * 2, ox + w + step * 2, oy + h - step * 2, [0xD2, 0xDD, 0xD9]); // 맨 뒤
+                rect(ox + step, oy - step, ox + w + step, oy + h - step, [0xAE, 0xC0, 0xB9]); // 가운데
             }
             for y in 0..h {
                 for x in 0..w {
@@ -303,12 +307,12 @@ pub fn make(req: &Request) -> HBITMAP {
                 }
             }
             if req.badge.is_some() {
-                // 얇은 테두리
+                // 앞장 흰 테두리
                 for x in ox..ox + w {
                     for &y in &[oy, oy + h - 1] {
                         if x >= 0 && y >= 0 && x < n && y < n {
                             let d = ((y * n + x) * 4) as usize;
-                            canvas[d..d + 3].copy_from_slice(&[150, 150, 150]);
+                            canvas[d..d + 3].copy_from_slice(&[255, 255, 255]);
                         }
                     }
                 }
@@ -316,7 +320,7 @@ pub fn make(req: &Request) -> HBITMAP {
                     for &x in &[ox, ox + w - 1] {
                         if x >= 0 && y >= 0 && x < n && y < n {
                             let d = ((y * n + x) * 4) as usize;
-                            canvas[d..d + 3].copy_from_slice(&[150, 150, 150]);
+                            canvas[d..d + 3].copy_from_slice(&[255, 255, 255]);
                         }
                     }
                 }
